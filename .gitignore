@@ -1,0 +1,14 @@
+# Your private files: never commit
+me.md
+gemini_key.txt
+cache/
+logs/
+history/
+chrome-profile/
+pluto-bridge-extension/config.js
+
+# Built files (attached to GitHub Releases instead)
+dist/
+__pycache__/
+*.pyc
+private_words.txt

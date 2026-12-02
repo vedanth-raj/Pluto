@@ -1,0 +1,7 @@
+# Pluto's Python packages. setup.ps1 installs them into Pluto's own environment.
+faster-whisper>=1.1,<2
+kokoro-onnx>=0.4,<1
+numpy>=1.26
+websockets>=13
+websocket-client>=1.8
+sounddevice>=0.5,<1

@@ -1,0 +1,112 @@
+<div align="center">
+
+<img src="website/favicon.svg" width="72" alt="Pluto">
+
+# Pluto
+
+**Talk to your laptop. It actually does things.**
+
+A free, private voice assistant for Windows that listens, understands what you mean and gets work done.
+
+[**Download PlutoSetup.exe**](https://github.com/vedanth-raj/Pluto/releases/latest/download/PlutoSetup.exe) · [Website](#website) · [How it works](#how-it-works) · [Privacy](#privacy-and-safety)
+
+<img src="docs/screenshots/website-hero.png" alt="The Pluto website: Talk to your laptop. It actually does things." width="900">
+
+</div>
+
+---
+
+## What Pluto does
+
+| | |
+|---|---|
+| **Talk the way you talk** | Say "Hey Pluto" and speak. Interrupt it any time: it lowers its voice, checks it's really you, and listens. Pause mid-sentence and it waits for the rest. |
+| **Feelings in its voice** | Warm, natural answers. Happy for good news, gentle when things are hard. |
+| **It does the work** | Opens apps the way a person would (Windows search, then the app comes to the front), works in your own signed-in Chrome, and tries another way when the first one fails. |
+| **Understands context** | Right after "open WhatsApp", "open the Design team group" means the group inside WhatsApp. |
+| **Builds your ideas** | "Build me a habit tracker website": Pluto designs it, writes the code, runs and tests it, and opens it for you. Publishing only after your yes. |
+| **Sees your screen** | "What do you think of this?" Pluto looks and answers. |
+| **Remembers** | "Remember that I like dark mode." Passwords and numbers are never kept. |
+| **Works offline** | Setup picks the best local AI model for your PC. |
+| **Hears you clearly** | On NVIDIA graphics, a large speech model runs on the GPU in about half a second. |
+
+## Pluto Control
+
+A calm place to type or talk, watch tasks happen in plain words, stop anything with one click, and pick up past conversations.
+
+<p align="center">
+<img src="docs/screenshots/panel-light.png" width="260" alt="Pluto Control: chat with a task in progress">
+<img src="docs/screenshots/history-light.png" width="260" alt="Pluto Control: history">
+<img src="docs/screenshots/panel-dark.png" width="260" alt="Pluto Control: dark mode">
+</p>
+<p align="center">
+<img src="docs/screenshots/welcome-light.png" width="260" alt="Pluto Control: welcome and suggestions">
+<img src="docs/screenshots/settings-light.png" width="260" alt="Pluto Control: settings">
+</p>
+
+<sub>Screenshots use demo data only.</sub>
+
+## How it works
+
+1. **Download** [`PlutoSetup.exe`](https://github.com/vedanth-raj/Pluto/releases/latest/download/PlutoSetup.exe). One small file, no account.
+2. **Double-click it.** Setup checks your RAM, graphics card and disk, installs what's missing (Python 3.12, ffmpeg and Ollama, through winget), downloads the voice and speech models, picks the best offline AI model for your hardware, and adds **Pluto** and **Pluto Control** to your desktop.
+3. **Say "Hey Pluto".** Or open Pluto Control and type. Add a free [Gemini key](https://aistudio.google.com/apikey) in Settings for online answers and tasks.
+
+> Windows may say *"Windows protected your PC"* because Pluto isn't code-signed yet. Click **More info**, then **Run anyway**. Setup installs only into your own user folder (`%LOCALAPPDATA%\Pluto`).
+
+| Your PC | Offline model |
+|---|---|
+| Graphics card with 8 GB or more, and 16 GB RAM | `qwen3.5:9b` |
+| 12 GB RAM, or 8 GB RAM with a 4 GB graphics card | `qwen3.5:4b` |
+| 8 GB RAM | `qwen3.5:2b` |
+| Less | `qwen3.5:0.8b` |
+
+## Privacy and safety
+
+- **Speech stays on your PC.** Speech recognition (faster-whisper) and Pluto's voice (Kokoro) run locally. Audio is never saved or uploaded.
+- **Quiet during calls.** When another app uses the microphone, Pluto closes it completely.
+- **Never your passwords.** It won't type passwords, codes, card or ID numbers.
+- **Asks first.** Sending messages, paying, buying, deleting and publishing always need your yes. Commands that change your PC are shown to you first; risky ones are refused.
+- **History on your PC.** Turn saving off or clear it any time in Pluto Control.
+- **Offline when you want.** Say "go offline" and nothing leaves your laptop. When online, the words of your question go to Google Gemini with your own key.
+
+## Requirements
+
+Windows 10 or 11 (64-bit) · 8 GB RAM (16 GB recommended) · 5 to 10 GB free disk · a microphone.
+Optional: an NVIDIA graphics card (faster, more accurate listening) and a free Gemini key (online answers and tasks).
+
+## Things to try
+
+"Open WhatsApp" · "Open the Design team group" · "What's on my screen?" · "Check my latest emails" · "Find my resume and open it" · "Turn on Bluetooth" · "Build me a habit tracker" · "What are you doing?" · "Don't close Claude" (while a task runs) · "Stop the task" · "Go offline" · "Bye"
+
+## Website
+
+The product site lives in [`website/`](website): plain HTML, CSS and JavaScript, no build step.
+
+## Building from source
+
+```powershell
+# the setup package (privacy-checked zip)
+powershell -ExecutionPolicy Bypass -File .\build_package.ps1
+# the one-click installer: dist\PlutoSetup.exe
+powershell -ExecutionPolicy Bypass -File .\build_exe.ps1
+```
+
+Run from source with Python 3.12 and the packages in `installer/requirements.txt`: `pythonw assistant.py --supervise`, then `pythonw control.py --open` for the panel.
+
+| File | What it is |
+|---|---|
+| `assistant.py` | Pluto: wake word, conversation, the brain (Gemini online, local Qwen offline), routing |
+| `voice.py` | Ears (faster-whisper, GPU when available), voice with moods (Kokoro), talking over Pluto |
+| `agent.py`, `desktop.py` | Hands: the browser agent (your Chrome) and the desktop agent (mouse, keyboard, PowerShell) |
+| `builder.py` | Turns ideas into working projects |
+| `control.py`, `control.html` | Pluto Control, served only on `127.0.0.1` with a secret token |
+| `overlay.py` | The glowing screen edge and the "Ask Pluto" bar |
+| `sessions.py` | Conversation history (local files) |
+| `micguard.py` | Closes the mic while another app uses it |
+| `pluto-bridge-extension/` | Optional Chrome extension so tasks run in your own Chrome |
+| `installer/` | Setup, uninstall, requirements |
+
+## License
+
+[MIT](LICENSE)
