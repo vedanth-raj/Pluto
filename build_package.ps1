@@ -10,10 +10,14 @@
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File .\build_package.ps1
 #>
-param([string]$Version = (Get-Date -Format "yyyy.MM.dd"))
+param([string]$Version = "")
 
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
+if (-not $Version) {  # the release number lives in VERSION (also the GitHub release tag: v<VERSION>)
+    $vf = Join-Path $Root "VERSION"
+    $Version = if (Test-Path $vf) { (Get-Content $vf -Raw).Trim() } else { Get-Date -Format "yyyy.MM.dd" }
+}
 $Inst = Join-Path $Root "installer"
 $Dist = Join-Path $Root "dist"
 $Stage = Join-Path $Dist "Pluto-Setup"

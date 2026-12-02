@@ -4,6 +4,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Pluto</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='a' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%235b8cff'/%3E%3Cstop offset='.35' stop-color='%239b7bea'/%3E%3Cstop offset='.65' stop-color='%23e07a92'/%3E%3Cstop offset='1' stop-color='%23f4a95c'/%3E%3C/linearGradient%3E%3C/defs%3E%3Ccircle cx='32' cy='32' r='28' fill='url(%23a)'/%3E%3C/svg%3E">
+<script>try{const t=localStorage.getItem("plutoTheme");if(t==="light"||t==="dark")document.documentElement.dataset.theme=t}catch(e){}</script>
 <style>
 :root{
   --bg:#f5f6fa;--surface:#fff;--surface2:#f0f2f7;--line:#e6e8ef;--line2:#d9dce5;--text:#15171c;--muted:#6b7180;--faint:#9aa0ad;
@@ -133,6 +135,19 @@ body[data-s=listening] #talk{color:#fff;background:var(--ok);animation:ring 1.6s
 .toggle i:after{content:"";position:absolute;top:3px;left:3px;width:18px;height:18px;border-radius:50%;background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.2);transition:transform .25s var(--ease)}
 .toggle input:checked+i{background:var(--accent)}.toggle input:checked+i:after{transform:translateX(16px)}
 #info{font-size:11.5px;color:var(--faint);padding:10px 18px;min-height:16px}
+#connect{display:none;margin:2px 16px 10px;padding:14px;border-radius:var(--radius);background:var(--surface);border:1px solid var(--line);box-shadow:var(--shadow);animation:rise .35s var(--ease)}
+#connect.show{display:block}#connect b{font-size:13.5px}#connect p{margin:2px 0 10px;font-size:12.5px;color:var(--muted)}
+#connect .rowc{display:flex;gap:8px}#connect input{flex:1;min-width:0;height:36px;border-radius:10px;border:1px solid var(--line);background:var(--surface2);color:var(--text);padding:0 10px;font:inherit;outline:none}
+#connect input:focus{border-color:var(--accent)}#connect a{color:var(--accent);font-size:12px;text-decoration:none}#connect a:hover{text-decoration:underline}
+#cerr{font-size:12px;color:var(--danger);min-height:0;margin-top:6px}
+.seg{display:flex;gap:4px;padding:3px;border-radius:11px;background:var(--surface)}
+.seg button{flex:1;height:30px;border-radius:8px;font-size:12.5px;color:var(--muted);transition:background .2s,color .2s,box-shadow .2s}
+.seg button.on{background:var(--accent-soft);color:var(--text);box-shadow:var(--shadow)}
+.pill.upd{color:var(--accent);border-color:color-mix(in srgb,var(--accent) 35%,var(--line));display:none}.pill.upd.show{display:inline-flex}
+.msg{position:relative}.copy{position:absolute;right:-30px;bottom:2px;width:24px;height:24px;border-radius:7px;display:grid;place-items:center;color:var(--faint);opacity:0;transition:opacity .15s,background .15s}
+.row:hover .copy{opacity:1}.copy:hover{background:var(--surface2);color:var(--text)}
+#ver{font-size:12px;color:var(--muted);display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 0}
+#ver a{color:var(--accent)}
 #toast{position:fixed;left:50%;bottom:96px;transform:translate(-50%,16px);opacity:0;background:var(--text);color:var(--bg);font-size:12.5px;
   padding:8px 14px;border-radius:99px;transition:all .3s var(--ease);pointer-events:none;z-index:9}
 #toast.show{opacity:1;transform:translate(-50%,0)}
@@ -150,6 +165,14 @@ body[data-s=listening] #talk{color:#fff;background:var(--ok);animation:ring 1.6s
   <button class="pill" id="mode" title="Switch between online and offline"><span class="d"></span><span id="modeT">Online</span></button>
   <span class="pill" id="chrome" title="Pluto works in your own Chrome through the Pluto Bridge extension"><span class="d"></span><span id="chromeT">Chrome</span></span>
   <span class="pill" id="ears" title="Speech recognition"><span class="d"></span><span id="earsT">Mic</span></span>
+  <button class="pill upd" id="upd" title="A new version of Pluto is ready">Update available</button>
+</div>
+<div id="connect">
+  <b>Connect Pluto's online brain (free)</b>
+  <p>A free Gemini key lets Pluto answer anything, do tasks for you, and build your ideas. It stays on this PC.</p>
+  <div class="rowc"><input type="password" id="ckey" placeholder="Paste your Gemini key" autocomplete="off" aria-label="Gemini key"><button class="btn primary" id="cgo">Connect</button></div>
+  <div style="display:flex;justify-content:space-between;margin-top:8px"><a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">Get a free key ↗</a><a href="#" id="clater">Later</a></div>
+  <div id="cerr"></div>
 </div>
 <div id="task"><div class="spin"></div><div class="tx"><div class="t1" id="taskT">Working on it</div><div class="t2" id="taskD"></div></div><button class="btn" id="stop">Stop</button></div>
 <div id="banner"><span id="bwhen"></span><button class="btn primary" id="cont">Continue</button><button class="btn" id="back">Back</button></div>
@@ -175,6 +198,9 @@ body[data-s=listening] #talk{color:#fff;background:var(--ok);animation:ring 1.6s
   <div style="flex:1;overflow-y:auto">
     <div class="gh" style="margin-top:4px">You</div>
     <div class="group"><label class="field"><span>Your name</span><input type="text" id="name" maxlength="40"></label></div>
+    <div class="gh">Look</div>
+    <div class="group"><div class="field"><span>Theme (Pluto Control and the "Ask Pluto" bar)</span>
+      <div class="seg" id="theme"><button data-t="system">System</button><button data-t="light">Light</button><button data-t="dark">Dark</button></div></div></div>
     <div class="gh">Brain</div>
     <div class="group">
       <label class="field"><span>Gemini key (free, for tasks and online answers)</span><input type="password" id="gkey" placeholder="Paste a key from aistudio.google.com/apikey"></label>
@@ -185,6 +211,8 @@ body[data-s=listening] #talk{color:#fff;background:var(--ok);animation:ring 1.6s
       <div class="field sw"><span>Start Pluto with Windows</span><label class="toggle"><input type="checkbox" id="startup" aria-label="Start Pluto with Windows"><i></i></label></div>
       <div class="field sw"><span>Keep my chat history on this PC</span><label class="toggle"><input type="checkbox" id="savehist" aria-label="Keep my chat history on this PC"><i></i></label></div>
     </div>
+    <div class="gh">About</div>
+    <div class="group"><div id="ver"><span id="verT">Pluto</span><button class="btn" id="chk" style="height:30px;padding:0 12px">Check for updates</button></div></div>
     <div id="info"></div>
   </div>
   <div class="foot"><button class="btn primary" id="save">Save</button><button class="btn danger" id="quit">Turn Pluto off</button></div>
@@ -208,7 +236,14 @@ function emptyNote(){const e=el("div","empty");e.appendChild(orb());
 function addMsg(m){const log=$("log");const d=day(m.t);if(d!==lastDay){log.appendChild(el("div","day",d));lastDay=d;lastWho=""}
   const who=m.who==="you"?"you":"pluto";const r=el("div","row "+who+(lastWho===who?" cont":""));
   if(who==="pluto")r.appendChild(el("span","av"));const b=el("div","msg",m.text);
-  b.title=(who==="you"?"You":"Pluto")+" · "+hhmm(m.t)+(who==="you"&&m.via==="typed"?" · typed":"");r.appendChild(b);log.appendChild(r);lastWho=who}
+  b.title=(who==="you"?"You":"Pluto")+" · "+hhmm(m.t)+(who==="you"&&m.via==="typed"?" · typed":"");
+  if(who==="pluto"){const c=el("button","copy");c.title="Copy";c.setAttribute("aria-label","Copy this reply");
+    c.innerHTML='<svg class="ico" viewBox="0 0 24 24" style="width:14px;height:14px"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h8"/></svg>';
+    c.onclick=()=>{navigator.clipboard.writeText(m.text).then(()=>toast("Copied"),()=>toast("Couldn't copy"))};b.appendChild(c)}
+  r.appendChild(b);log.appendChild(r);lastWho=who}
+let laterKey=false,themeForced=false,lastTheme=null,updInfo=null;
+function applyTheme(t){if(themeForced)return;lastTheme=t;const r=document.documentElement;if(t==="light"||t==="dark")r.dataset.theme=t;else delete r.dataset.theme;
+  try{localStorage.setItem("plutoTheme",t)}catch(e){}for(const b of document.querySelectorAll("#theme button"))b.classList.toggle("on",b.dataset.t===t)}
 function show(msgs,replace){const log=$("log");if(replace){log.replaceChildren();lastDay="";lastWho=""}const e=log.querySelector(".empty");if(e&&msgs.length)e.remove();
   if(!msgs.length&&!log.children.length){log.appendChild(emptyNote());return}for(const m of msgs)addMsg(m);if(msgs.length)log.scrollTop=1e9}
 function stateKey(s){s=s||"";if(/^Paused/.test(s))return "paused";if(/^Speaking/.test(s))return "speaking";if(/^Working/.test(s))return "working";
@@ -222,6 +257,8 @@ async function poll(){if(polling)return;polling=true;try{const r=await api("/api
   $("earsT").textContent=st.ears==="cuda"?"Accurate ears":"Mic ready";$("ears").classList.toggle("on",!!st.mic);
   $("hk").textContent=st.hotkey&&st.hotkey.indexOf("no free")<0?'Say "Hey Pluto" or press '+st.hotkey:'Say "Hey Pluto"';
   const t=$("task");t.classList.toggle("show",!!st.task);if(st.task){$("taskT").textContent=st.task_text||"Working on it";$("taskD").textContent=st.doing||"Thinking about the next step…"}
+  $("connect").classList.toggle("show",!st.gemini&&!laterKey&&!viewing);
+  if(st.theme&&st.theme!==lastTheme)applyTheme(st.theme);
 }catch(e){document.body.dataset.s="off";$("state").textContent="Pluto is not running"}
   polling=false;clearTimeout(timer);timer=setTimeout(poll,800)}
 function openSheet(id){$(id).classList.add("show");$("scrim").classList.add("show")}
@@ -253,14 +290,32 @@ $("clearall").onclick=async()=>{if(!confirm("Delete all your saved chats? This c
 $("gear").onclick=()=>{$("name").value=st.user_name&&st.user_name!=="friend"?st.user_name:"";const sel=$("model");sel.replaceChildren();
   for(const m of st.models||[]){const o=el("option","",m);o.selected=m===st.offline_model;sel.appendChild(o)}
   $("startup").checked=!!st.startup;$("savehist").checked=st.save_history!==false;$("gkey").value="";
+  for(const b of document.querySelectorAll("#theme button"))b.classList.toggle("on",b.dataset.t===(st.theme||"system"));
+  $("verT").textContent="Pluto "+(st.version||"")+(updInfo&&updInfo.update?" · version "+updInfo.latest+" is ready":"");
   $("gkey").placeholder=st.gemini?"Key saved. Paste a new one to replace it":"Paste a key from aistudio.google.com/apikey";
   $("info").textContent=(st.mic?"Mic: "+st.mic:"")+(st.hotkey?" · Talk key: "+st.hotkey:"");openSheet("settings")};
 $("save").onclick=async()=>{const r=await api("/api/settings",{user_name:$("name").value,offline_model:$("model").value,startup:$("startup").checked,
   save_history:$("savehist").checked,gemini_key:$("gkey").value.trim()});if(r&&r.error){$("info").textContent=r.error;return}
-  $("gkey").value="";closeSheets();toast("Settings saved")};
+  $("gkey").value="";closeSheets();toast(r&&r.note?r.note:"Settings saved")};
+for(const b of document.querySelectorAll("#theme button"))b.onclick=()=>{applyTheme(b.dataset.t);api("/api/settings",{theme:b.dataset.t})};
+async function connectKey(){const k=$("ckey").value.trim();$("cerr").textContent="";if(!k){$("cerr").textContent="Paste your key first.";return}
+  $("cgo").disabled=true;$("cgo").textContent="Checking…";const r=await api("/api/settings",{gemini_key:k}).catch(()=>({error:"Pluto isn't running."}));
+  $("cgo").disabled=false;$("cgo").textContent="Connect";if(r.error){$("cerr").textContent=r.error;return}
+  $("ckey").value="";$("connect").classList.remove("show");toast(r.note||"Connected")}
+$("cgo").onclick=connectKey;$("ckey").addEventListener("keydown",e=>{if(e.key==="Enter")connectKey()});
+$("clater").onclick=e=>{e.preventDefault();laterKey=true;$("connect").classList.remove("show")};
+async function checkUpdate(force){try{updInfo=await api("/api/update"+(force?"?force=1":""))}catch(e){return null}
+  $("upd").classList.toggle("show",!!updInfo.update);return updInfo}
+$("upd").onclick=()=>window.open(updInfo&&updInfo.url||"https://main.dawsg4yjdurrr.amplifyapp.com","_blank","noopener");
+$("chk").onclick=async()=>{$("verT").textContent="Checking…";const u=await checkUpdate(true);
+  if(!u){$("verT").textContent="Couldn't check right now";return}
+  if(u.error)$("verT").textContent="Pluto "+u.current+" · couldn't check right now";
+  else if(u.update){$("verT").replaceChildren(document.createTextNode("Version "+u.latest+" is ready · "));const a=el("a","","Download");a.href=u.url;a.target="_blank";a.rel="noopener";$("verT").appendChild(a)}
+  else $("verT").textContent="Pluto "+u.current+" · you're up to date"};
 $("quit").onclick=()=>{if(confirm("Turn Pluto off? It stops listening until you start it again."))api("/api/action",{action:"quit"})};
 document.addEventListener("keydown",e=>{if(e.key==="Escape")closeSheets()});
-const qs=new URLSearchParams(location.search);if(qs.get("theme"))document.documentElement.dataset.theme=qs.get("theme");
+const qs=new URLSearchParams(location.search);if(qs.get("theme")){document.documentElement.dataset.theme=qs.get("theme");themeForced=true}
+if(qs.get("nokey"))laterKey=false;setTimeout(()=>checkUpdate(false),3000);
 if(qs.get("shot")){const s=document.createElement("style");s.textContent="*{animation-duration:0s!important;animation-iteration-count:1!important;transition:none!important;scroll-behavior:auto!important}";document.head.appendChild(s)}
 poll().then(()=>{if(location.hash==="#history")$("hist").click();if(location.hash==="#settings")$("gear").click()});$("q").focus();
 </script>

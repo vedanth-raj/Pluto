@@ -74,9 +74,60 @@ def status(p):
             "hotkey": getattr(p, "hotkey", ""), "mic": getattr(p, "device", ""), "user_name": A.user_name(),
             "offline_model": A.brain_model(), "models": MODELS, "startup": os.path.exists(startup_link()),
             "brain": A._online.get("model", ""), "save_history": s.get("save_history", True),
+            "theme": s.get("theme", "system"), "version": version(),
             "task_text": getattr(busy, "task_text", "")[:140] if busy else "",
             "doing": (busy.report().get("doing_now", "") if busy and hasattr(busy, "report") else "")[:140],
             "ears": getattr(getattr(p, "ears", None), "device", "")}
+
+
+RELEASES = "https://api.github.com/repos/vedanth-raj/Pluto/releases/latest"
+DOWNLOAD_PAGE = "https://main.dawsg4yjdurrr.amplifyapp.com"
+_update = {"t": 0.0, "info": None}
+
+
+def version():
+    for p in (os.path.join(HERE, "VERSION"),):
+        try:
+            with open(p, encoding="utf-8") as f:
+                return f.read().strip() or "dev"
+        except OSError:
+            pass
+    return "dev"
+
+
+def _vt(v):
+    return tuple(int(x) for x in re.findall(r"\d+", v)[:3]) or (0,)
+
+
+def check_update(force=False):
+    """Is a newer Pluto on GitHub? Checked at most every 6 hours (no personal data is sent)."""
+    if _update["info"] and not force and time.time() - _update["t"] < 6 * 3600:
+        return _update["info"]
+    cur = version()
+    info = {"current": cur, "latest": cur, "update": False, "url": DOWNLOAD_PAGE}
+    try:
+        req = urllib.request.Request(RELEASES, headers={"User-Agent": "Pluto", "Accept": "application/vnd.github+json"})
+        with urllib.request.urlopen(req, timeout=8) as r:
+            tag = json.load(r).get("tag_name", "").lstrip("v")
+        if tag:
+            info["latest"] = tag
+            info["update"] = cur != "dev" and _vt(tag) > _vt(cur)
+    except (OSError, ValueError):
+        info["error"] = "Couldn't check right now."
+    _update.update(t=time.time(), info=info)
+    return info
+
+
+def check_key(key):
+    """Does this Gemini key work? True, False (refused), or None (couldn't check, e.g. no internet)."""
+    req = urllib.request.Request("https://generativelanguage.googleapis.com/v1beta/models?pageSize=1", headers={"x-goog-api-key": key})
+    try:
+        urllib.request.urlopen(req, timeout=8).close()
+        return True
+    except urllib.error.HTTPError as e:
+        return False if e.code in (400, 401, 403) else None
+    except OSError:
+        return None
 
 
 def load_memory(c):
@@ -128,6 +179,8 @@ def make_handler(p, tok):
                     n = 0
                 sid, msgs = p.history.current(n)
                 return self._send(200, {"status": status(p), "sid": sid, "from": n, "messages": msgs})
+            if u.path == "/api/update":
+                return self._send(200, check_update(force=q.get("force", [""])[0] == "1"))
             if u.path == "/api/sessions":
                 return self._send(200, {"sessions": p.history.list(q.get("q", [""])[0])})
             if u.path == "/api/session":
@@ -177,16 +230,25 @@ def make_handler(p, tok):
                     s["offline_model"] = body["offline_model"]
                 if "save_history" in body:
                     s["save_history"] = bool(body["save_history"])
+                note = ""
                 key = str(body.get("gemini_key", "")).strip()
                 if key:  # saved only on this PC (gemini_key.txt, never sent back to the page)
                     if not re.fullmatch(r"[A-Za-z0-9._\-]{20,200}", key):
                         return self._send(400, {"error": "That doesn't look like a Gemini key."})
+                    works = check_key(key)
+                    if works is False:
+                        return self._send(400, {"error": "That key didn't work. Copy it again from aistudio.google.com/apikey."})
                     with open(A.KEY_FILE, "w", encoding="utf-8") as f:
                         f.write(key)
+                    note = "Connected." if works else "Saved. I'll check it when you're online."
+                if body.get("theme") in ("system", "light", "dark"):
+                    s["theme"] = body["theme"]
                 A.save_settings(s)
+                if hasattr(p, "ui"):
+                    p.ui.light = A.theme_is_light()  # the "Ask Pluto" bar follows the new theme at once
                 if "startup" in body and bool(body["startup"]) != os.path.exists(startup_link()):
                     set_startup(bool(body["startup"]))
-                return self._send(200, {"ok": True, "status": status(p)})
+                return self._send(200, {"ok": True, "note": note, "status": status(p)})
             if path == "/api/session":  # History: continue, delete, or start a new chat
                 a, sid = body.get("action"), str(body.get("id", ""))
                 if a == "continue":

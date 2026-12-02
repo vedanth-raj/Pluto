@@ -23,6 +23,7 @@ A free, private voice assistant for Windows that listens, understands what you m
 | **Talk the way you talk** | Say "Hey Pluto" and speak. Interrupt it any time: it lowers its voice, checks it's really you, and listens. Pause mid-sentence and it waits for the rest. |
 | **Feelings in its voice** | Warm, natural answers. Happy for good news, gentle when things are hard. |
 | **It does the work** | Opens apps the way a person would (Windows search, then the app comes to the front), works in your own signed-in Chrome, and tries another way when the first one fails. |
+| **Your apps first** | "Send a message on WhatsApp" uses the WhatsApp app if it's installed, and the website in Chrome if it isn't. Say "in the browser" to choose the website. |
 | **Understands context** | Right after "open WhatsApp", "open the Design team group" means the group inside WhatsApp. |
 | **Builds your ideas** | "Build me a habit tracker website": Pluto designs it, writes the code, runs and tests it, and opens it for you. Publishing only after your yes. |
 | **Sees your screen** | "What do you think of this?" Pluto looks and answers. |
@@ -32,7 +33,7 @@ A free, private voice assistant for Windows that listens, understands what you m
 
 ## Pluto Control
 
-A calm place to type or talk, watch tasks happen in plain words, stop anything with one click, and pick up past conversations.
+A calm place to type or talk, watch tasks happen in plain words, stop anything with one click, and pick up past conversations. Light and dark themes (Settings > Look: System, Light or Dark) also change the "Ask Pluto" bar.
 
 <p align="center">
 <img src="docs/screenshots/panel-light.png" width="260" alt="Pluto Control: chat with a task in progress">
@@ -40,6 +41,7 @@ A calm place to type or talk, watch tasks happen in plain words, stop anything w
 <img src="docs/screenshots/panel-dark.png" width="260" alt="Pluto Control: dark mode">
 </p>
 <p align="center">
+<img src="docs/screenshots/connect-light.png" width="260" alt="Pluto Control: connect a free Gemini key after install">
 <img src="docs/screenshots/welcome-light.png" width="260" alt="Pluto Control: welcome and suggestions">
 <img src="docs/screenshots/settings-light.png" width="260" alt="Pluto Control: settings">
 </p>
@@ -50,7 +52,8 @@ A calm place to type or talk, watch tasks happen in plain words, stop anything w
 
 1. **Download** [`PlutoSetup.exe`](https://github.com/vedanth-raj/Pluto/releases/latest/download/PlutoSetup.exe). One small file, no account.
 2. **Double-click it.** Setup checks your RAM, graphics card and disk, installs what's missing (Python 3.12, ffmpeg and Ollama, through winget), downloads the voice and speech models, picks the best offline AI model for your hardware, and adds **Pluto** and **Pluto Control** to your desktop.
-3. **Say "Hey Pluto".** Or open Pluto Control and type. Add a free [Gemini key](https://aistudio.google.com/apikey) in Settings for online answers and tasks.
+3. **Say "Hey Pluto".** Or open Pluto Control and type. For online answers and tasks, paste a free [Gemini key](https://aistudio.google.com/apikey) into the **Connect** card that Pluto Control shows after install (or Settings > Brain any time). Pluto checks the key with Google before saving it, and it stays on your PC.
+4. **Updates.** Pluto Control shows when a new version is out (Settings > About > Check for updates).
 
 > Windows may say *"Windows protected your PC"* because Pluto isn't code-signed yet. Click **More info**, then **Run anyway**. Setup installs only into your own user folder (`%LOCALAPPDATA%\Pluto`).
 
@@ -106,6 +109,13 @@ Run from source with Python 3.12 and the packages in `installer/requirements.txt
 | `micguard.py` | Closes the mic while another app uses it |
 | `pluto-bridge-extension/` | Optional Chrome extension so tasks run in your own Chrome |
 | `installer/` | Setup, uninstall, requirements |
+
+## What's new in 1.1
+
+- Light mode for Pluto Control and the "Ask Pluto" bar, following Windows or your choice.
+- Connect your free Gemini key right in Pluto Control after install; a wrong key is caught before it's saved.
+- Tasks for apps like WhatsApp, Spotify or Instagram use the installed app first, then the website.
+- A new app icon, update check, and copy buttons on Pluto's answers.
 
 ## License
 

@@ -209,6 +209,19 @@ def brain_model():
     return settings().get("offline_model") or BRAIN
 
 
+def theme_is_light():
+    """Pluto's look: 'light', 'dark', or 'system' (follows Windows' app colour setting)."""
+    t = settings().get("theme", "system")
+    if t in ("light", "dark"):
+        return t == "light"
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize") as k:
+            return bool(winreg.QueryValueEx(k, "AppsUseLightTheme")[0])
+    except OSError:
+        return True
+
+
 def settings():
     try:
         with open(SETTINGS, encoding="utf-8") as f:
@@ -553,6 +566,12 @@ NOT_SITE = re.compile(r"\b(my|file|files|folder|document|documents|pdf|doc|photo
                       r"desktop|picture|video|song|it|this|that|new|last|recent)\b|\.(pdf|docx?|xlsx?|pptx?|txt|png|jpe?g|mp4)$")
 
 
+# Services that have both a Windows app and a website: tasks use the app when it's installed, else the website
+SERVICE_IN_TASK = re.compile(r"\b(whatsapp|telegram|instagram|facebook|messenger|linkedin|youtube|spotify|netflix|prime video|"
+                             r"discord|slack|teams|zoom|outlook|notion|canva|figma|chat ?gpt|claude|snapchat|pinterest)\b", re.I)
+IN_BROWSER = re.compile(r"\b(chrome|browser|edge|brave|firefox|website|web ?site|web version|web app|web\.whatsapp)\b", re.I)
+
+
 def open_site(name):
     """Not an installed app: Chrome, Google it, click the top result. Returns the page title, or None."""
     try:
@@ -652,6 +671,7 @@ class Pluto:
         self.queue = []         # tasks you asked for while Pluto was busy: done next, in order
         self.barge_at, self.barged = 0.0, None  # when you last talked over Pluto, and what it was saying
         self.ui = overlay.Overlay()  # glowing screen edge + "Ask Pluto" pill
+        self.ui.light = theme_is_light()  # white or dark "Ask Pluto" bar, like the rest of Pluto
         self.ui.start()
         threading.Thread(target=self._load, args=(delay, mic), daemon=True).start()
 
@@ -955,12 +975,31 @@ class Pluto:
         if self._busy_agent():  # one job at a time: this one goes next in line
             self.queue.append((task, kind))
             return "[warm] Sure, I'll do that right after I finish what I'm doing now.", "agent:queued"
+        task, kind = self._app_or_web(task, kind)
         self.agent = {"web": self.web_agent, "build": self.builder}.get(kind, self.desk_agent)
         self.agent.start(task)
         RECENT_TASKS.append((time.time(), {"web": "in their Chrome", "build": "building"}.get(kind, "on the desktop"), task))
         if kind == "build":
             return "[excited] Ooh, I love this idea! I'll plan it, build it and test it, and keep you posted.", "agent:build"
         return "[happy] On it! I'll tell you when it's done.", f"agent:{kind}"
+
+    def _app_or_web(self, task, kind):
+        """Like a person: a task in WhatsApp, Instagram, Spotify... uses the app if this PC has it, else its website.
+        If you said 'browser' or 'website', that wins."""
+        if kind == "build":
+            return task, kind
+        m = SERVICE_IN_TASK.search(task)
+        if not m:
+            return task, kind
+        name = m.group(1)
+        if IN_BROWSER.search(task):
+            return task, "web"
+        app = apps.find(name, self.app_list, 70)
+        if app:
+            log("task uses the installed app", app["name"])
+            return task + f" (Use the {app['name']} app installed on this PC: open it with open_app, then do it there.)", "desk"
+        log("app not installed, using the website", name)
+        return task + f" ({name.title()} isn't installed on this PC: use its website in Chrome.)", "web"
 
     def _open_now(self, name):
         """Open an app (Windows search, in front) or a website (Chrome, Google, top result)."""
@@ -981,6 +1020,7 @@ class Pluto:
         while not self.quit.wait(2):
             if self.queue and not self._busy_agent():
                 task, kind = self.queue.pop(0)
+                task, kind = self._app_or_web(task, kind)
                 log("starting the next task in line", task[:200])
                 self.agent = {"web": self.web_agent, "build": self.builder}.get(kind, self.desk_agent)
                 self.agent.start(task)

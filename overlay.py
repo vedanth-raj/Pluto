@@ -180,6 +180,7 @@ class Overlay:
         self.q = queue.Queue()
         self.mic_level = 0.0
         self.frames = 0
+        self.light = False  # True: a white "Ask Pluto" bar with dark text (white mode)
 
     # ---- called from Pluto (any thread) ----
     def start(self):
@@ -249,21 +250,28 @@ class Overlay:
         bx0, bx1, by0, by1 = int(bars_x - PH * 0.2), int(bars_x + PH * 0.2), int(cy - PH * 0.3), int(cy + PH * 0.3)
         byy, bxx = np.mgrid[by0:by1, bx0:bx1].astype(np.float32)
 
+        # white mode: a white bar with dark text; dark mode: a near-black bar with white text
+        LIGHT = {"bg": np.array([0.985, 0.985, 0.99], np.float32), "ink": np.array([0.09, 0.1, 0.12], np.float32),
+                 "mic_bg": np.array([0.86, 0.89, 0.96], np.float32), "glyph": np.array([0.22, 0.27, 0.38], np.float32), "shadow": 0.28}
+        DARK = {"bg": bg, "ink": np.ones(3, np.float32), "mic_bg": mic_bg, "glyph": WHITE, "shadow": 0.45}
+
         def make_base(text, listening):
+            c = LIGHT if self.light else DARK
             img = np.zeros((PHH, PWW, 4), np.float32)
-            over(img, np.zeros(3, np.float32), shadow)
-            over(img, bg, body * 0.94)
+            over(img, np.zeros(3, np.float32), shadow * (c["shadow"] / 0.45))
+            over(img, c["bg"], body * (0.97 if self.light else 0.94))
             if text:
                 m = np.zeros_like(body)
                 m[int(cy - text_h / 2):int(cy - text_h / 2) + text_h, text_x0:text_x0 + text_w] = text_mask(
                     text, text_w, text_h, int(PH * (0.36 if len(text) < 26 else 0.28)))
-                over(img, np.ones(3, np.float32), m)
+                over(img, c["ink"], m)
             if listening:
-                over(img, mic_bg, mic_disc)
-            over(img, WHITE, mic_glyph)
+                over(img, c["mic_bg"], mic_disc)
+            over(img, c["glyph"], mic_glyph)
             return img
 
         state, text, base, shown_at, hide_at, vis, target = "hidden", None, None, 0.0, None, 0.0, 0.0
+        base_light = self.light
         pending, msg, frame = [], wt.MSG(), 1 / 45
         while True:
             t_frame = time.time()
@@ -280,8 +288,8 @@ class Overlay:
                     if vis < 0.05:
                         shown_at = time.time()
                     label = {"listening": b or "Ask Pluto", "thinking": b or "Thinking…", "hello": b or "Pluto is on"}.get(a, b)
-                    if base is None or label != text or (a == "listening") != (state == "listening"):
-                        base = make_base(label, a == "listening")
+                    if base is None or label != text or (a == "listening") != (state == "listening") or base_light != self.light:
+                        base, base_light = make_base(label, a == "listening"), self.light
                     state, text, hide_at, target = a, label, None, 1.0
                 else:
                     hide_at = time.time() + a
@@ -302,6 +310,8 @@ class Overlay:
                     pass
                 continue
             t = now - shown_at
+            if base_light != self.light:  # the theme changed while the bar is showing: redraw it in the new colours
+                base, base_light = make_base(text, state == "listening"), self.light
             speed = {"thinking": 0.45, "speaking": 0.3}.get(state, 0.22)
             lvl = self.mic_level
             self.mic_level *= 0.85
@@ -331,7 +341,7 @@ class Overlay:
                 bx = bars_x + (j - 1) * PH * 0.12
                 bars = np.maximum(bars, np.clip(PH * 0.035 - np.abs(bxx - bx) + 0.5, 0, 1) * np.clip(hgt / 2 - np.abs(byy - cy) + 0.5, 0, 1))
             sub = img[by0:by1, bx0:bx1]
-            over(sub, WHITE, bars)
+            over(sub, (LIGHT if base_light else DARK)["glyph"], bars)
             slide = int((1 - min(1.0, vis * 1.2)) * -40 * s)  # pill slides down while fading in
             self.pill.push(img * min(1.0, vis), self.pill.x, top + slide)
             self.frames += 1
