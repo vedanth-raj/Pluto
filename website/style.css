@@ -178,6 +178,7 @@ section{padding:120px 24px}
 .tabs-row{display:inline-flex;gap:4px;padding:5px;border-radius:14px;background:var(--bg2);box-shadow:inset 0 0 0 1px var(--line);margin-bottom:34px}
 .tab{border:0;background:none;font:inherit;font-size:14.5px;color:var(--muted);padding:9px 16px;border-radius:10px;cursor:pointer;transition:background .25s,color .25s,box-shadow .25s}
 .tab:hover{color:var(--ink)}.tab.on{background:#fff;color:var(--ink);box-shadow:var(--sh1)}
+@media (max-width:560px){.tabs-row{display:flex;flex-wrap:wrap;justify-content:center;max-width:100%}.tab{padding:8px 10px;font-size:13.5px}}
 .frame{width:min(420px,100%);margin:0 auto;border-radius:20px;background:#fff;box-shadow:inset 0 0 0 1px var(--line),var(--sh3);overflow:hidden;transition:transform .6s var(--ease)}
 .frame:hover{transform:translateY(-4px)}
 .wchrome{display:flex;align-items:center;gap:6px;height:36px;padding:0 14px;background:#f6f7f9;border-bottom:1px solid var(--line);font-size:12.5px;color:var(--faint)}
