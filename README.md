@@ -8,7 +8,7 @@
 
 A free, private voice assistant for Windows that listens, understands what you mean and gets work done.
 
-[**Download PlutoSetup.exe**](https://github.com/vedanth-raj/Pluto/releases/latest/download/PlutoSetup.exe) · [Website](#website) · [How it works](#how-it-works) · [Privacy](#privacy-and-safety)
+[**Download PlutoSetup.exe**](https://github.com/vedanth-raj/Pluto/releases/latest/download/PlutoSetup.exe) · [Website](https://main.dawsg4yjdurrr.amplifyapp.com) · [How it works](#how-it-works) · [Privacy](#privacy-and-safety)
 
 <img src="docs/screenshots/website-hero.png" alt="The Pluto website: Talk to your laptop. It actually does things." width="900">
 
@@ -81,7 +81,7 @@ Optional: an NVIDIA graphics card (faster, more accurate listening) and a free G
 
 ## Website
 
-The product site lives in [`website/`](website): plain HTML, CSS and JavaScript, no build step.
+Live at **https://main.dawsg4yjdurrr.amplifyapp.com** (AWS Amplify Hosting). The source is in [`website/`](website): plain HTML, CSS and JavaScript, no build step.
 
 ## Building from source
 
