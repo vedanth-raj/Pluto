@@ -70,12 +70,39 @@ TYPE_TASK = re.compile(r"\b(type|write|enter|fill in|put)\b.+\b(in|into|box|fiel
 # "... in the message box": the box the task names
 BOX_IN_TASK = re.compile(r"\b(?:in|into)\s+(?:the\s+|my\s+|this\s+|that\s+|a\s+)?(?P<box>[a-z][\w ]{0,30}?)\s*(?:box|field|bar)\b", re.I)
 TEXT_KINDS = ("Edit", "ComboBox", "Document")
+# The whole task is "type X in the Y box" (maybe "but don't send it"): Pluto does it without the model, in about a second
+QUICK_TYPE = re.compile(r"^(?:please\s+)?(?:just\s+)?(?:type|write|enter|put)\s+(?P<text>.+?)\s+(?:in|into)\s+(?:the\s+|my\s+|"
+                        r"this\s+|that\s+|a\s+)?(?P<box>[a-z][\w ]{0,30}?)\s*(?:box|field|bar)\s*[,.]?\s*(?P<rest>.*?)[\s.!]*$", re.I)
+NO_SEND = re.compile(r"^(?:(?:but|and)\s+)?(?:don'?t|do not|without)\s+(?:send|sending|press(?:ing)?\s+enter)(?:\s+it)?$", re.I)
+QUOTED = re.compile(r"""^(["'“‘])(.+)(["'”’])$""")
+
+
+def box_words(box):
+    """The words that name a box: 'message' from 'the message', none from 'the'."""
+    return [w for w in re.findall(r"[a-z]{3,}", box.lower()) if w not in ("the", "this", "that", "your")]
+
+
+def quick_type_parts(task):
+    """(text, box words) when the task is only typing something into a named box, else None."""
+    m = QUICK_TYPE.match(task.strip())
+    if not m or (m.group("rest") and not NO_SEND.match(m.group("rest"))) or not box_words(m.group("box")):
+        return None
+    text, q = m.group("text").strip(), QUOTED.match(m.group("text").strip())
+    if q:
+        text = q.group(2)
+    elif re.search(r"\b(send|enter|press|submit|click|open|then|and then)\b", text, re.I):
+        return None  # more than typing ("hello and send it"): the model does it step by step
+    elif re.match(r"(?:my|your|our|his|her|their)\b", text, re.I):
+        return None  # "my address" means the address, not those words
+    if not text or len(text) > 500:
+        return None
+    return text, m.group("box").strip()
 
 
 def task_box(items, task):
     """The box a 'type X in the Y box' task names, when it's in the list ('message box' -> "Type a message"), else None."""
     m = BOX_IN_TASK.search(task) if TYPE_TASK.search(task) else None
-    words = [w for w in re.findall(r"[a-z]{3,}", m.group("box").lower()) if w not in ("the", "this", "that", "your")] if m else []
+    words = box_words(m.group("box")) if m else []
     best, score, tie = None, 0, False
     for c in items:
         name = c["name"].lower()  # a whole word counts more: "message" is "Type a message" over "Search messages"
@@ -195,6 +222,32 @@ class LocalAgent(desktop.DesktopAgent):
         return {"why": "", "action": "done", "text": "", "success": False}
 
     # ---- the fast way to open a chat ----
+    def _quick_type(self, task, steps):
+        """'type hello team in the message box': click that box and type, no model (about a second instead of ~20).
+        Returns what to say, or None (the model does it, as before)."""
+        parts = quick_type_parts(task)
+        if not parts or browser_agent.SENSITIVE.search(task) or self.cancel.is_set():
+            return None
+        text, _words = parts
+        view = self._look(shot_if_empty=False)
+        box = task_box(view["items"], task)
+        if not box or browser_agent.SENSITIVE.search(box["name"] + " " + (view["title"] or "")):
+            return None  # not on screen (or a password-like box): the model finds its way, or refuses
+        if not self._allowed_desktop(box["name"], task):
+            return None
+        self.now_doing = f'typing in "{box["name"]}"'
+        self.progress(f"Typing in {box['name'][:40]}")
+        self.last_url = view["title"]
+        desktop.click(*uia.centre(box))
+        time.sleep(0.3)
+        result = super()._do("type_text", {"text": text, "target": box["name"], "press_enter": False}, task)
+        if "error" in result:
+            return None
+        steps.append(f'Typed "{text[:60]}" in "{box["name"]}" -> done')
+        self.log("offline helper: typed without the model in", repr(box["name"]))
+        sent = " I haven't sent it." if re.search(r"message|chat|reply|comment", box["name"], re.I) else ""
+        return f'Done. I typed "{text[:80]}" in "{box["name"]}".{sent}'
+
     def _open_chat(self, task, steps):
         """WhatsApp / Telegram: open the app, search for the chat, click it. Returns a summary, or None (the model takes
         over, knowing what was done)."""
@@ -405,7 +458,7 @@ class LocalAgent(desktop.DesktopAgent):
         steps = []  # one line each: what was done, and whether it changed anything
         if not self._ready():  # the laptop is locked and stayed locked (or you stopped the task)
             return self._not_ready()
-        done_fast = self._open_chat(task, steps)
+        done_fast = self._open_chat(task, steps) or self._quick_type(task, steps)
         if done_fast:
             self.notify(done_fast)
             return None

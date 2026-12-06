@@ -113,6 +113,10 @@ Run from source with Python 3.12 and the packages in `installer/requirements.txt
 | `pluto-bridge-extension/` | Optional Chrome extension so tasks run in your own Chrome |
 | `installer/` | Setup, uninstall, requirements |
 
+## What's new in 1.2.2
+
+- "Type hello team in the message box" (offline) is done in about a second, without the AI model: Pluto finds the box you named, types, and tells you it hasn't sent anything. Sending, pressing Enter, password-like boxes and anything more complex still go step by step as before.
+
 ## What's new in 1.2.1
 
 - Pluto ignores its own voice, and stops listening after an answer while a video or music is playing.
