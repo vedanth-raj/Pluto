@@ -204,6 +204,17 @@ try {
     if ($gpuEars) { $BaseNeedGB += 1.7 }  # the accurate speech model for the graphics card
     Write-Info ("RAM {0} GB | graphics: {1} ({2} GB) | free on {3} {4} GB" -f $spec.RamGB, $spec.Gpu, $spec.VramGB, $spec.Drive, $spec.FreeGB)
     $best = Select-BestModel $spec
+    # An update: keep what you chose before (your name, and the offline brain you picked in Pluto Control)
+    $old = $null
+    $oldSettings = Join-Path $App "cache\pluto_settings.json"
+    if (Test-Path $oldSettings) { try { $old = Get-Content $oldSettings -Raw | ConvertFrom-Json } catch { $old = $null } }
+    if ($old) {
+        Write-Info "Updating your Pluto: your name, key, settings and history stay." "Green"
+        if (-not $Name -and $old.user_name) { $Name = [string]$old.user_name }
+        if (-not $Model -and $old.offline_model -and $Sizes.Contains([string]$old.offline_model)) {
+            $best = [pscustomobject]@{ Model = [string]$old.offline_model; Why = "the one you use now"; SizeGB = $Sizes[[string]$old.offline_model] }
+        }
+    }
     if ($Model) { $best = [pscustomobject]@{ Model = $Model; Why = "chosen by you"; SizeGB = $Sizes[$Model] } }
     Write-Info ("Offline brain: {0} ({1} GB download) - {2}" -f $best.Model, $best.SizeGB, $best.Why) "Green"
     $need = $BaseNeedGB + $(if ($SkipModel) { 0 } else { $best.SizeGB })
@@ -228,7 +239,8 @@ try {
         Write-Info "- download the speech models (about 0.6 GB) and the Kokoro voice (about 0.35 GB) into $Kokoro"
         if ($gpuEars) { Write-Info "- download the accurate speech model for your NVIDIA card (large-v3-turbo, about 1.6 GB)" }
         if (-not $SkipModel) { Write-Info "- download the offline brain: ollama pull $($best.Model)" }
-        Write-Info "- ask your name, an optional free Gemini key, and whether Pluto starts with Windows"
+        if ($old) { Write-Info "- keep your name, key, settings and history, and ask whether Pluto starts with Windows" }
+        else { Write-Info "- ask your name, an optional free Gemini key, and whether Pluto starts with Windows" }
         if (-not $NoShortcuts) { Write-Info "- add 'Pluto' and 'Pluto Control' to the Desktop and Start menu, plus 'Uninstall Pluto'" }
         if (-not $NoLaunch) { Write-Info "- start Pluto and open Pluto Control" }
         Write-Host ""

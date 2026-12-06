@@ -51,7 +51,7 @@ PRIVATE = re.compile(r"pass ?(word|code)|\botp\b|\bpin\b|cvv|card (number|no)|aa
 
 THIS = r"(?:(?:this|that|the|my|current|currently|active|open|opened|top|front)\s+)*"
 NOUN = r"(?:window|app|application|program|screen|one|thing|page)"
-WHERE = r"(?: (?:on|from|in) (?:my|the) (?:screen|laptop|desktop|computer|pc))?"
+WHERE = r"(?: (?:on|from|in) (?:my|the|your|this) (?:screen|laptop|desktop|computer|pc))?"
 OPS = {"close": "close", "quit": "close", "exit": "close", "shut": "close", "minimize": "minimize", "minimise": "minimize",
        "hide": "minimize", "maximize": "maximize", "maximise": "maximize", "restore": "restore", "unminimize": "restore"}
 OP = r"(close|quit|exit|shut|minimi[sz]e|hide|maximi[sz]e|restore|unminimi[sz]e)"
@@ -70,14 +70,29 @@ def clean(text):
     t = re.sub(r"[^\w\s'%+-]", " ", text.lower().replace("wi-fi", "wifi"))
     t = re.sub(r"\s+", " ", t).strip()
     t = re.sub(r"^(?:(?:hey|hi|okay|ok|pluto|please|can you|could you|would you|will you|just|now|go ahead and|i want you to|"
-               r"i want to|can i|kindly)\s+)+", "", t)
+               r"i want to|can i|kindly|to)\s+)+", "", t)  # "to": Whisper's "Hey Pluto to turn off..."
     t = re.sub(r"(?:\s+(?:please|for me|now|right now|quickly|real quick|thanks|thank you|pluto|immediately|asap))+$", "", t)
     return t.strip()
 
 
+ASKS = re.compile(r"\b(open|send|type|write|search|find|play|click|go to|call|message|delete|remove|buy|pay|install|download|"
+                  r"post|reply|turn|switch|set|start|run|book|order|close|quit|minimi[sz]e|maximi[sz]e|hide|restore|and|then|also)\b", re.I)
+
+
 def parse(text):
-    """The command's meaning as (what, details), or None if this isn't an instant command. Does nothing itself."""
-    t = clean(text)
+    """The command's meaning as (what, details), or None if this isn't an instant command. Does nothing itself.
+    'No, just leave it wherever it is, just minimise this WhatsApp window right now': the command at the end counts, when
+    the words before it don't ask for anything else."""
+    p = _parse(clean(text), text)
+    if p is not None:
+        return p
+    parts = [x for x in re.split(r"[,.;!?]+|\bjust\b", text) if x.strip()]
+    if len(parts) < 2 or ASKS.search(" ".join(parts[:-1])):
+        return None
+    return _parse(clean(parts[-1]), parts[-1])
+
+
+def _parse(t, text):
     if not t or len(t.split()) > 12 or re.search(r"\b(and|then|after that|also|but)\b", t):
         return None
     if t in SHORTCUTS:  # "save", "undo", "exit full screen"
@@ -243,8 +258,19 @@ def _vcall(obj, index, restype, *args):
     return fn(obj, *args)
 
 
-def _endpoint():
-    """The speakers' volume control (Windows Core Audio): IAudioEndpointVolume of the default output."""
+def speaker_level():
+    """How loud the speakers are playing right now, 0-1 (a video, music, a call... and Pluto's own voice)."""
+    meter = _endpoint("C02216F6-8C67-4B5B-9D00-D008E73E0064")  # IAudioMeterInformation
+    try:
+        peak = ctypes.c_float(0)
+        _vcall(meter, 3, ctypes.c_long, ctypes.byref(peak))  # GetPeakValue
+        return float(peak.value)
+    finally:
+        _vcall(meter, 2, ctypes.c_ulong)
+
+
+def _endpoint(iid="5CDF2C82-841E-4546-9722-0CF74078229A"):
+    """A control of the default speakers (Windows Core Audio): IAudioEndpointVolume unless another interface is asked for."""
     ctypes.windll.ole32.CoInitialize(None)
     enum = ctypes.c_void_p()
     hr = ctypes.windll.ole32.CoCreateInstance(ctypes.byref(_GUID.of("BCDE0395-E52F-467C-8E3D-C4579291692E")), None, 0x17,
@@ -256,8 +282,8 @@ def _endpoint():
         if _vcall(enum, 4, ctypes.c_long, ctypes.c_int(0), ctypes.c_int(1), ctypes.byref(dev)) or not dev.value:  # eRender, eMultimedia
             raise OSError("no speakers")
         try:
-            iid = _GUID.of("5CDF2C82-841E-4546-9722-0CF74078229A")
-            if _vcall(dev, 3, ctypes.c_long, ctypes.byref(iid), ctypes.c_uint32(0x17), ctypes.c_void_p(), ctypes.byref(vol)) or not vol.value:
+            guid = _GUID.of(iid)
+            if _vcall(dev, 3, ctypes.c_long, ctypes.byref(guid), ctypes.c_uint32(0x17), ctypes.c_void_p(), ctypes.byref(vol)) or not vol.value:
                 raise OSError("no volume control")
         finally:
             _vcall(dev, 2, ctypes.c_ulong)
@@ -471,10 +497,19 @@ def run(what, arg, app_list=()):
     return None
 
 
+URGENT = re.compile(r"\b(right now|now|immediately|asap|right away|at once)\b", re.I)
+
+
+def wanted_anyway(p, text):
+    """While a task uses the screen: a window you name ('minimise WhatsApp'), or anything you want 'right now', is still done
+    at once (you're the boss). 'Close it' alone goes to the brain: it may mean the task. Typing never cuts in."""
+    return p[0] != "type" and ((p[0] == "window" and bool(p[1][1])) or bool(URGENT.search(text)))
+
+
 def handle(text, app_list=(), busy=False, log=lambda *a: None):
     """(reply, action) if this was an instant command and it's done, else None."""
     p = parse(text)
-    if not p or (busy and p[0] in SCREEN_USERS):
+    if not p or (busy and p[0] in SCREEN_USERS and not wanted_anyway(p, text)):
         return None
     if p[0] in SCREEN_USERS and desktop.screen_locked():  # windows, keys and Settings can't be reached on the lock screen
         return "[calm] Your laptop's locked right now. Unlock it and ask me again.", "quick:locked"

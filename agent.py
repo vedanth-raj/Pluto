@@ -699,6 +699,9 @@ class Agent:
             said = ("\n\nTHE USER SAID DURING THE TASK (this overrides the plan; follow it):\n- " + "\n- ".join(self.user_said)
                     if self.user_said else "")
             content = self._gemini(trimmed, system + said, smart=smart or getattr(self, "prefer_smart", False))
+            if self.cancel.is_set():  # you said stop while it was thinking: don't do the step it just chose
+                self.notify("Okay, I stopped the task.")
+                return None
             smart = False
             history.append(content)
             call = next((p["functionCall"] for p in content.get("parts", []) if "functionCall" in p), None)

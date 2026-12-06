@@ -126,7 +126,21 @@ SCREEN_Q = re.compile(r"\bscreen\b|\b(can|do|did|could) you see\b|\bwhat (do|can
                       r"code|email|mail|window|tab|document|doc|chart|graph|post|meme|website|site|question|problem|screenshot)\b|"
                       r"^what'?s? (is )?(this|that)$")
 SCREEN_ACTION = re.compile(r"^(turn|switch|set|change|increase|decrease|raise|lower|dim|brighten|take|record|share|lock|rotate|"
-                           r"open|close|go to|search|send|save|download|delete|play|pause|stop|scroll|click|type)\b")
+                           r"open|close|go to|search|send|save|download|delete|play|pause|stop|scroll|click|type|minimi[sz]e|"
+                           r"maximi[sz]e|hide|restore|quit|exit|move|resize|bring)\b")
+# "Just stop and close this WhatsApp window": stop the task, then do the rest at once
+STOP_AND = re.compile(r"^(?:no |okay |ok )?(?:just )?(?:stop|cancel|abort)(?: it| that| this| the task| everything| what you're doing)?"
+                      r"(?: and| then| and then)+ (?:just )?(.{4,})$")
+
+
+def own_echo(text, said, ago):
+    """Pluto's own words coming back through the mic just after it spoke ('I'll tell you when it's done.')."""
+    words = re.findall(r"[a-z0-9']+", text.lower())
+    if len(words) < 4 or ago > 10 or not said:
+        return False
+    mine = re.findall(r"[a-z0-9']+", said.lower())
+    same = sum(b.size for b in difflib.SequenceMatcher(None, words, mine).get_matching_blocks())
+    return same / len(words) >= 0.85
 LOOK = re.compile(r"\[\[\s*LOOK\s*:?\s*(.*?)\s*\]\]", re.I | re.S)
 LOOKING = ["[curious] Let me take a look.", "[warm] One sec, looking.", "[curious] Ooh, let me see."]
 WEB_WORDS = re.compile(r"\b(chatgpt|veo|flow|website|webpage|web page|browser|google|youtube|linkedin|gmail|naukri|indeed|amazon|"
@@ -269,10 +283,14 @@ def watch_network(stop):
     """Background: keep is_online() current, and keep the offline brain loaded whenever Pluto relies on it (no
     internet, offline mode, or no Gemini key), so it answers in seconds instead of first loading for ~15 s."""
     _online["watching"] = True
-    warmed = 0.0
+    warmed, first = 0.0, True
     while True:
         _set_online(_probe())
         needed = not _online["ok"] or settings().get("mode", "auto") == "offline" or not gemini_available()
+        if first:  # start the offline brain's server now (not the model: that's only loaded when needed), so a task
+            first = False  # that loses the internet later doesn't first wait ~10 s for Ollama to start
+            if not needed:
+                ensure_ollama()
         if not needed:
             warmed = 0.0
         elif time.time() - warmed > 25 * 60:
@@ -555,24 +573,43 @@ def ask_brain(question):
     return ans, "offline"
 
 
+_ollama_lock = threading.Lock()
+
+
+def _ollama_exe():
+    """Where Ollama is installed: its usual place, then anywhere on PATH, then Program Files."""
+    usual = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "Ollama", "ollama.exe")
+    if os.path.isfile(usual):
+        return usual
+    import shutil
+    return shutil.which("ollama") or os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "Ollama", "ollama.exe")
+
+
 def ensure_ollama():
-    """Start the offline brain (Ollama) if it isn't running. True when it's up."""
+    """Start the offline brain (Ollama) if it isn't running. True when it's up. One caller at a time, so a warm-up and a
+    question at the same moment don't start it twice."""
     if _ollama_up():
         return True
-    env = dict(os.environ)
-    if settings().get("ollama_models"):
-        env["OLLAMA_MODELS"] = settings()["ollama_models"]
-    exe = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "Ollama", "ollama.exe")
-    try:
-        subprocess.Popen([exe, "serve"], env=env, creationflags=NOWIN, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    except OSError as e:  # Ollama isn't installed here
-        log("offline brain: can't start Ollama", repr(e)[:80])
-        return False
-    for _ in range(20):
-        time.sleep(0.5)
-        if _ollama_up():
+    with _ollama_lock:
+        if _ollama_up():  # another caller just started it
             return True
-    return False
+        env = dict(os.environ)
+        if settings().get("ollama_models"):
+            env["OLLAMA_MODELS"] = settings()["ollama_models"]
+        try:
+            subprocess.Popen([_ollama_exe(), "serve"], env=env, creationflags=NOWIN,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError as e:  # Ollama isn't installed here
+            log("offline brain: can't start Ollama", repr(e)[:80])
+            return False
+        start = time.time()
+        while time.time() - start < 25:  # usually ~10 s on a cold laptop
+            time.sleep(0.5)
+            if _ollama_up():
+                log("offline brain: started Ollama", f"{time.time() - start:.1f}s")
+                return True
+        log("offline brain: Ollama didn't start in 25 s")
+        return False
 
 
 def brain_system_offline(hard=False):
@@ -785,6 +822,8 @@ class Pluto:
         self.turn = 0           # each new command; an answer that arrives after you've moved on is not spoken
         self.partial = None     # you paused mid-sentence: Pluto waits a moment for the rest
         self.last_said = ""     # Pluto's last words: a hint for hearing your reply (names, terms)
+        self.said_at = 0.0      # when Pluto last finished speaking (its own words can come back through the mic)
+        self.media_at = 0.0     # when the speakers last played something that wasn't Pluto (a video, music)
         self.queue = []         # tasks you asked for while Pluto was busy: done next, in order
         self.barge_at, self.barged = 0.0, None  # when you last talked over Pluto, and what it was saying
         self.ui = overlay.Overlay()  # glowing screen edge + "Ask Pluto" pill
@@ -856,6 +895,7 @@ class Pluto:
         try:
             return self.mouth.say(text)
         finally:
+            self.said_at = time.time()
             if simple:
                 self.speaking_until = time.time() + 0.5
 
@@ -936,7 +976,7 @@ class Pluto:
         stream = self.voice.MicStream(self.device)
         seg = self.voice.Segmenter(silence_s=0.8, max_s=20.0)  # long commands fit; a short breath doesn't end them
         stream.start()
-        last_check, last_sound, last_beat, peak, talking = 0.0, time.time(), time.time(), 0.0, False
+        last_check, last_sound, last_beat, peak, talking, loud = 0.0, time.time(), time.time(), 0.0, False, 0
         try:
             while not self.quit.is_set():
                 item = stream.get(timeout=1.0)
@@ -962,6 +1002,13 @@ class Pluto:
                     last_check = now
                     if micguard.users():
                         return  # a call started: close the mic now
+                    if not self.mouth.busy_at(now) and now - self.said_at > 0.5:
+                        try:
+                            loud = loud + 1 if quick.speaker_level() > 0.02 else 0
+                        except OSError:
+                            loud = 0
+                        if loud >= 2:  # sound for a second or more (not a beep): a video or music is playing
+                            self.media_at = now
                 if self.wake_now.is_set():
                     self.wake_now.clear()
                     seg.reset()
@@ -1073,6 +1120,9 @@ class Pluto:
                 return
         if is_noise(text):
             return  # Whisper's "Thank you." on silence, coughs, "um": keep listening
+        if own_echo(text, self.last_said, time.time() - self.said_at):
+            log("ignored Pluto's own voice:", text)  # its words came back through the mic
+            return
         if not sure and len(text.split()) >= 3:  # Whisper itself wasn't sure: ask, rather than act on a mishearing
             log("not sure what was said:", text)
             self.ui.show("listening")
@@ -1218,11 +1268,21 @@ class Pluto:
             self.say("[calm] Okay, stopping the task.")
             self.ui.show("listening")
             return
+        media = time.time() - self.media_at < 5  # a video or music was playing when you spoke
+        stopped, m = None, STOP_AND.match(t)
+        if m and self._busy_agent():  # "just stop and close this WhatsApp window": stop the task, then do the rest at once
+            stopped = self._busy_agent()
+            stopped.stop()
+            self.queue.clear()
+            log(f"heard: {text}", "agent stop, then:", m.group(1))
+            text = t = m.group(1)
         self.ui.show("thinking", text)
-        busy = self._busy_agent()
+        busy = None if stopped else self._busy_agent()
         # Instant commands (volume, windows, tabs, brightness, Wi-Fi...): done at once, no AI, no internet. While a task
-        # is using the screen, ones that would get in its way are left to the brain.
+        # is using the screen, ones that would get in its way are left to the brain (unless you name the window or say "now").
         fast = quick.handle(text, self.app_list, busy=bool(busy), log=log)
+        if stopped and not fast and getattr(stopped, "thread", None):
+            stopped.thread.join(3)  # let the stopped task finish its last step, so the rest isn't queued behind it
         online = self._online_now()
         # While a task runs, the brain hears everything (it knows the task's progress): questions about it, changes to it
         # ("don't close Claude"), or a new job for afterwards. Keyword shortcuts would miss all of that.
@@ -1302,6 +1362,12 @@ class Pluto:
         if action == "QUIT":
             self.convo = False
             self.ui.hide(after=1.0)
+        elif self.convo and media and not quiet and self.pending is None and not plain.rstrip().endswith("?"):
+            # A video or music is playing: don't keep answering it. A follow-up still works for a few seconds, then it's
+            # "Hey Pluto" again. (In a quiet room the conversation stays open until you say bye.)
+            self.convo, self.deadline = False, time.time() + 6
+            log("a video or music is playing: back to 'Hey Pluto' after this answer")
+            self.ui.show("listening")
         elif self.convo:
             self.ui.show("listening")  # stay on screen until you say bye or press the hotkey
         else:

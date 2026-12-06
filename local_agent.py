@@ -67,6 +67,39 @@ CHAT = re.compile(r"^(?:please\s+)?(?:open|go to|show me|show|find|switch to)\s+
                   r"(?P<kind>\s+(?:group\s+chat|group|chat|conversation|messages))?\s+(?:in|on|from)\s+(?:the\s+)?"
                   r"(?P<app>whatsapp|telegram)\b", re.I)
 TYPE_TASK = re.compile(r"\b(type|write|enter|fill in|put)\b.+\b(in|into|box|field|bar)\b|^type\b", re.I)
+# "... in the message box": the box the task names
+BOX_IN_TASK = re.compile(r"\b(?:in|into)\s+(?:the\s+|my\s+|this\s+|that\s+|a\s+)?(?P<box>[a-z][\w ]{0,30}?)\s*(?:box|field|bar)\b", re.I)
+TEXT_KINDS = ("Edit", "ComboBox", "Document")
+
+
+def task_box(items, task):
+    """The box a 'type X in the Y box' task names, when it's in the list ('message box' -> "Type a message"), else None."""
+    m = BOX_IN_TASK.search(task) if TYPE_TASK.search(task) else None
+    words = [w for w in re.findall(r"[a-z]{3,}", m.group("box").lower()) if w not in ("the", "this", "that", "your")] if m else []
+    best, score, tie = None, 0, False
+    for c in items:
+        name = c["name"].lower()  # a whole word counts more: "message" is "Type a message" over "Search messages"
+        hits = sum(2 if re.search(rf"\b{w}\b", name) else 1 if w in name else 0 for w in words) if c["kind"] in TEXT_KINDS else 0
+        if hits > score:
+            best, score, tie = c, hits, False
+        elif hits and hits == score:
+            tie = True
+    return None if tie else best  # two boxes fit equally well: don't guess
+
+
+def stray_click(item, items, task):
+    """A 'type X in the Y box' task whose box is in the list: clicking anything else the task doesn't name (another chat,
+    a button) can only do harm, like typing into the wrong chat. Returns why it's refused, or ''."""
+    if not item or item["kind"] in TEXT_KINDS:
+        return ""
+    box = task_box(items, task)
+    if not box:
+        return ""  # not a typing task, or its box isn't on screen yet: other clicks may be how to get to it
+    name = item["name"].strip().strip('"').lower()
+    if name and name in task.lower():
+        return ""  # the task names it ("... in the STME group chat")
+    return (f'the task is to type in "{box["name"]}" (item {box["n"]}): use type with that number, which clicks the box '
+            f'itself. Clicking "{item["name"]}" isn\'t part of the task.')
 # Apps the helper may open for any task (tools for the job); any other app only when the task names it
 SYSTEM_APPS = re.compile(r"^(?:windows )?(settings|file explorer|explorer|control panel|task manager|notepad|calculator|"
                          r"snipping tool|paint|clock|camera|photos)$", re.I)
@@ -81,6 +114,15 @@ def _settings():
         return {}
 
 
+def _start_ollama():
+    """Start Ollama when it isn't running. Pluto passes in its own; this one is for the helper used on its own."""
+    try:
+        import assistant
+        return assistant.ensure_ollama()
+    except Exception:  # noqa: BLE001  (a missing part only means the retry fails, as before)
+        return False
+
+
 class NoModel(Exception):
     """The offline model can't be reached or isn't installed."""
 
@@ -89,7 +131,7 @@ class LocalAgent(desktop.DesktopAgent):
     kind, max_steps = "offline helper", MAX_STEPS
     # Pluto plugs in its own versions (the model chosen for this PC, and starting Ollama when it isn't running)
     model = staticmethod(lambda: _settings().get("offline_model") or "qwen3.5:4b")
-    ensure_ollama = staticmethod(lambda: None)
+    ensure_ollama = staticmethod(_start_ollama)
 
     # ---- seeing ----
     def _look(self, shot_if_empty=True):
@@ -253,6 +295,10 @@ class LocalAgent(desktop.DesktopAgent):
         if name in ("click", "type") and n is not None and item is None and not view["shot"]:
             return {"error": f"there's no item {n} in the list"}
         if name == "click":
+            stray = stray_click(item, view["items"], " ".join([task, *self.user_said]))
+            if stray:
+                self.log("offline helper: refused a stray click on", repr(item["name"]))
+                return {"error": stray}
             if item:
                 target, (x, y) = item["name"], uia.centre(item)
             elif view["shot"] and isinstance(a.get("x"), int) and isinstance(a.get("y"), int):
@@ -269,6 +315,10 @@ class LocalAgent(desktop.DesktopAgent):
         if name == "type":
             if not text:
                 return {"error": "nothing to type"}
+            box = task_box(view["items"], " ".join([task, *self.user_said])) if item else None
+            if box and box["n"] != item["n"]:  # the task names the box: it wins over the model's pick (search vs message)
+                self.log("offline helper: typing in", repr(box["name"]), "not", repr(item["name"]), "(the task names it)")
+                item = box
             target = item["name"] if item else (self.typed_into or "the box with the cursor")
             if item:
                 if browser_agent.SENSITIVE.search(target + " " + (self.last_url or "")):
@@ -360,7 +410,7 @@ class LocalAgent(desktop.DesktopAgent):
             self.notify(done_fast)
             return None
         deadline, warn, still, acted, early_done = time.time() + MAX_MINUTES * 60, "", 0, False, False
-        last_changed, typed = True, False
+        last_changed, typed, last_ok = True, False, ""  # last_ok: the last step that worked, to say if the model says nothing
         tried = {}  # (action, target) -> did it change the screen last time?
         view = self._look()
         for step in range(self.max_steps):
@@ -389,6 +439,9 @@ class LocalAgent(desktop.DesktopAgent):
                 return {"failed": ("My offline brain isn't installed on this laptop yet, so I can't do tasks without the "
                                    "internet. You can add it from Pluto Control." if missing else
                                    "My offline brain didn't answer just now. Please try again in a moment."), "final": True}
+            if self.cancel.is_set():  # you said stop while it was thinking: don't do the step it just chose
+                self.notify("Okay, I stopped the task.")
+                return None
             name, why = a.get("action"), str(a.get("why") or "").strip()
             self.status_text = why or f"step {step + 1}: {name}"
             if why:
@@ -399,7 +452,8 @@ class LocalAgent(desktop.DesktopAgent):
             self.log("agent", f"offline step {step + 1}: {name} {json.dumps({k: v for k, v in a.items() if k != 'why'})[:80]}",
                      why[:100])
             if name == "done":
-                summary = str(a.get("text") or "").strip() or "Done."
+                summary = str(a.get("text") or "").strip() or \
+                    (f"Done. I {last_ok[0].lower()}{last_ok[1:]}." if last_ok else "Done.")
                 if a.get("success") is False or browser_agent.FAILED.search(summary[:80]):
                     return {"failed": summary, "final": True}
                 untyped = TYPE_TASK.search(task) and not typed
@@ -429,6 +483,8 @@ class LocalAgent(desktop.DesktopAgent):
             acted = acted or "error" not in result
             typed = typed or (name == "type" and "error" not in result)
             line = self._line(a, view)  # item numbers refer to the window as it was before this step
+            if "error" not in result and name not in ("command", "wait", "ask", "scroll"):
+                last_ok = line
             before = view["key"]
             view = self._look()
             changed = view["key"] != before

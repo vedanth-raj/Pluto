@@ -113,6 +113,15 @@ Run from source with Python 3.12 and the packages in `installer/requirements.txt
 | `pluto-bridge-extension/` | Optional Chrome extension so tasks run in your own Chrome |
 | `installer/` | Setup, uninstall, requirements |
 
+## What's new in 1.2.1
+
+- Pluto ignores its own voice, and stops listening after an answer while a video or music is playing.
+- "Stop and close Chrome" stops the task and does the rest; stop also works while the offline model is deciding.
+- More commands are understood as instant ones ("to turn off the Wi-Fi", "close it on my screen", "okay, just close it"), and a named window or "right now" works even during a task.
+- Offline typing goes in the box you named and never clicks another chat first; an offline task ends by saying what was done.
+- The offline brain starts with Pluto, so the first offline task doesn't wait about 10 seconds.
+- Updating keeps your name, key, offline model, settings and history.
+
 ## What's new in 1.2
 
 - **Tasks work offline.** With no internet (or no Gemini key), Pluto does screen tasks with the AI model on your laptop instead of asking for a connection: open a WhatsApp chat, tick a box, type a message, change a setting. If the internet drops mid-task, it carries on offline.
