@@ -54,8 +54,8 @@ def status(p):
     import assistant as A
     import agent
     now = time.time()
-    busy = next((a for a in (getattr(p, "web_agent", None), getattr(p, "desk_agent", None), getattr(p, "builder", None))
-                 if a and a.busy), None)
+    busy = next((a for a in (getattr(p, "web_agent", None), getattr(p, "desk_agent", None), getattr(p, "builder", None),
+                             getattr(p, "local_agent", None)) if a and a.busy), None)
     if not p.ready.is_set():
         state = "Starting up..."
     elif p.paused_for:
@@ -63,7 +63,7 @@ def status(p):
     elif (getattr(p, "mouth", None) and p.mouth.playing) or (p.speaking_until > now and p.speaking_until - now < 50):
         state = "Speaking (talk over me to interrupt)" if getattr(p, "gate", None) else "Speaking"
     elif busy:
-        state = "Working: " + busy.status_text[:70]
+        state = "Working: " + ((busy.report().get("doing_now") if hasattr(busy, "report") else "") or busy.status_text)[:70]
     elif p.convo:
         state = "Listening"
     else:

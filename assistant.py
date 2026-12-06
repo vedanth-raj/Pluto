@@ -43,6 +43,7 @@ import numpy as np  # noqa: E402
 import apps  # noqa: E402
 import micguard  # noqa: E402
 import overlay  # noqa: E402
+import quick  # noqa: E402
 import sessions  # noqa: E402
 import voice  # noqa: E402  (models load later, in Pluto._load)
 
@@ -157,7 +158,7 @@ def describe_offline(desktop, question="What is on my screen?"):
     try:
         ensure_ollama()
         shot, _, _ = desktop.capture(1024)
-        body = {"model": brain_model(), "stream": False, "think": False, "keep_alive": "30m",
+        body = {"model": brain_model(), "stream": False, "think": False, "keep_alive": "60m",
                 "options": {"num_ctx": 4096, "num_predict": 110, "temperature": 0.4},
                 "messages": [{"role": "user", "content": f"This is the user's laptop screen. They say: '{question[:200]}'. "
                               "Answer about what is on the screen in two short, warm spoken sentences.", "images": [shot]}]}
@@ -236,15 +237,49 @@ def save_settings(s):
         json.dump(s, f)
 
 
+def _probe():
+    """Can Google's AI service be reached? (2 seconds at most)"""
+    try:
+        socket.create_connection(("generativelanguage.googleapis.com", 443), timeout=2).close()
+        return True
+    except OSError:
+        return False
+
+
+def _set_online(ok):
+    was, _online["ok"], _online["t"] = _online["ok"], ok, time.time()
+    if was != ok and _online.get("watching"):
+        log("internet", "is back" if ok else "is down: answers and tasks use the offline brain")
+
+
+def mark_offline():
+    """A request just failed for lack of internet: from now on Pluto goes offline at once (no more waiting on it)."""
+    _set_online(False)
+
+
 def is_online():
-    if time.time() - _online["t"] > 30:
-        try:
-            socket.create_connection(("generativelanguage.googleapis.com", 443), timeout=1.5).close()
-            _online["ok"] = True
-        except OSError:
-            _online["ok"] = False
-        _online["t"] = time.time()
+    """Is the internet up? Never waits: a watcher keeps the answer fresh (every 5 s while offline, 20 s while online),
+    and a request that fails for lack of internet marks Pluto offline straight away."""
+    if not _online["t"]:  # asked before the watcher's first check
+        _set_online(_probe())
     return _online["ok"]
+
+
+def watch_network(stop):
+    """Background: keep is_online() current, and keep the offline brain loaded whenever Pluto relies on it (no
+    internet, offline mode, or no Gemini key), so it answers in seconds instead of first loading for ~15 s."""
+    _online["watching"] = True
+    warmed = 0.0
+    while True:
+        _set_online(_probe())
+        needed = not _online["ok"] or settings().get("mode", "auto") == "offline" or not gemini_available()
+        if not needed:
+            warmed = 0.0
+        elif time.time() - warmed > 25 * 60:
+            warm_offline_brain()
+            warmed = time.time()
+        if stop.wait(5 if not _online["ok"] else 20):
+            return
 
 
 def gemini_key():
@@ -484,6 +519,9 @@ def ask_gemini(question, hard=False):
                 cool(model, 60 if e.code == 429 else 20)
         except (OSError, KeyError, ValueError) as e:
             log("gemini", model, repr(e)[:80])
+            if isinstance(e, OSError) and not _probe():  # no internet: no point trying the other models
+                mark_offline()
+                return None
             cool(model, 20)
     return None
 
@@ -512,33 +550,79 @@ def ask_brain(question):
     if recent and is_online():
         webbrowser.open("https://www.google.com/search?q=" + urllib.parse.quote(question))
         return "I can't check live information myself, so I've opened the latest Google results for you.", "google-live"
-    ans = ask_qwen(question)
+    ans = ask_qwen(question, hard)
     remember(question, ans)
     return ans, "offline"
 
 
 def ensure_ollama():
-    """Start the offline brain (Ollama) if it isn't running."""
+    """Start the offline brain (Ollama) if it isn't running. True when it's up."""
     if _ollama_up():
-        return
+        return True
     env = dict(os.environ)
     if settings().get("ollama_models"):
         env["OLLAMA_MODELS"] = settings()["ollama_models"]
     exe = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "Ollama", "ollama.exe")
-    subprocess.Popen([exe, "serve"], env=env, creationflags=NOWIN, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        subprocess.Popen([exe, "serve"], env=env, creationflags=NOWIN, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError as e:  # Ollama isn't installed here
+        log("offline brain: can't start Ollama", repr(e)[:80])
+        return False
     for _ in range(20):
         time.sleep(0.5)
         if _ollama_up():
-            break
+            return True
+    return False
 
 
-def ask_qwen(question):
+def brain_system_offline(hard=False):
+    """The offline model's instructions: the same Pluto, in about a third of the words (it reads every word before it
+    answers, so this is most of the speed). What changes each time (memory, the running task, the time) comes last."""
+    n = user_name()
+    length = "three or four short spoken sentences" if hard else "one or two short spoken sentences"
+    return (f"You are Pluto, {n}'s friendly voice assistant on their Windows laptop, talking out loud. You run on this "
+            f"laptop without the internet, so you can't look things up: answer from what you know, and if something needs "
+            f"live information (news, weather, prices, scores), say so kindly. Answer in {length}, natural and warm. Start "
+            f"with one mood tag: [warm], [happy], [calm], [curious], [playful], [serious] or [sympathetic]. No lists, "
+            f"markdown or emojis. If you're not sure, say so.\n"
+            f"You can operate this laptop. When {n} wants something done in an app, a file, a folder or a setting, reply "
+            f"with only [[DO desk: what they asked, in their own words, plus any details from the conversation]]. To just open "
+            f"an app: [[OPEN: its name]]. If it's about something on their screen: [[LOOK: their question]]. Never say "
+            f"you can't see or control the laptop.\n"
+            f"Examples: 'Open Spotify.' -> [[OPEN: Spotify]] | (after opening WhatsApp) 'Open STME group.' -> [[DO desk: "
+            f"open the STME group chat in WhatsApp]] | 'What's on my screen?' -> [[LOOK: What's on my screen?]] | "
+            f"'What's the capital of Japan?' -> [warm] That's Tokyo!\n"
+            f"Speech recognition can mishear words ('Cloud' is often 'Claude'): go by what they most likely meant. To "
+            f"remember something they ask you to: [[REMEMBER: the fact]]; to forget: [[FORGET: what]]. Never keep "
+            f"passwords, codes, card or ID numbers."
+            f"{memory_context()}{task_context()} {profile()} {context_text()}")
+
+
+def warm_offline_brain():
+    """Load the offline model now, with its instructions, so the next offline answer doesn't wait ~15 s for it."""
+    try:
+        if not ensure_ollama():
+            return
+        body = {"model": brain_model(), "stream": False, "think": False, "keep_alive": "60m",
+                "options": {"num_ctx": 4096, "num_predict": 1},
+                "messages": [{"role": "system", "content": brain_system_offline()}, {"role": "user", "content": "Hi"}]}
+        req = urllib.request.Request(OLLAMA + "/api/chat", data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+        start = time.time()
+        with urllib.request.urlopen(req, timeout=180) as r:
+            r.read()
+        log("offline brain ready", brain_model(), f"{time.time() - start:.1f}s")
+    except Exception as e:  # not downloaded, or busy: it just loads on the first question instead
+        log("offline brain warm-up skipped", repr(e)[:100])
+
+
+def ask_qwen(question, hard=False):
     """Short spoken answer from the offline model (with the same memory and context)."""
-    ensure_ollama()
-    msgs = [{"role": "system", "content": brain_system(False)}]
+    if not ensure_ollama():
+        return "[sympathetic] Sorry, I can't answer that without the internet: my offline brain isn't set up on this laptop."
+    msgs = [{"role": "system", "content": brain_system_offline(hard)}]
     msgs += [{"role": "assistant" if r == "model" else "user", "content": t} for r, t in HISTORY]
-    body = {"model": brain_model(), "stream": False, "think": False, "keep_alive": "30m",
-            "options": {"temperature": 0.3, "num_ctx": 4096, "num_predict": 160},
+    body = {"model": brain_model(), "stream": False, "think": False, "keep_alive": "60m",
+            "options": {"temperature": 0.3, "num_ctx": 4096, "num_predict": 220 if hard else 120},
             "messages": msgs + [{"role": "user", "content": question}]}
     req = urllib.request.Request(OLLAMA + "/api/chat", data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
     try:
@@ -591,6 +675,36 @@ def close_window(name):
         return False
 
 
+NO_NET_SITE = "[calm] {} is a website, and there's no internet right now, so it won't load. I can still open your apps and files."
+# A job about an app's window (not something inside it): no need to open the app first
+WINDOW_JOB = re.compile(r"^(?:please\s+)?(?:close|quit|exit|minimi[sz]e|maximi[sz]e|restore|hide|switch to|bring up|go back to)\b", re.I)
+QUEUE_TTL = 600  # a task asked for while Pluto was busy is dropped if it's still waiting after 10 minutes
+
+
+TASK_FILLER = {"the", "a", "an", "my", "please", "chat", "conversation", "for", "me", "now", "just", "can", "you", "could",
+               "pluto", "hey", "go", "ahead", "and"}
+
+
+def same_task(a, b):
+    """The same job asked for twice ('open STME group in WhatsApp' / 'open the STME group chat in WhatsApp')? The
+    same words apart from filler, allowing one word heard a little differently ('STM' / 'STME'), but not another
+    name ('Rahul' / 'Rohan'), another number or on/off."""
+    def words(x):
+        return set(re.findall(r"[a-z0-9']+", re.sub(r"\s*\(.*?\)\s*$", "", (x or "").lower()))) - TASK_FILLER
+    wa, wb = words(a), words(b)
+    if not wa or not wb:
+        return False
+    xa, xb = wa - wb, wb - wa
+    if not xa and not xb:
+        return True
+    if len(xa) == len(xb) == 1 and len(wa) >= 3:
+        x, y = xa.pop(), xb.pop()
+        if x.isdigit() or y.isdigit() or {x, y} == {"on", "off"}:
+            return False
+        return difflib.SequenceMatcher(None, x, y).ratio() >= 0.8
+    return False
+
+
 def handle(text, app_list):
     """Spoken command -> (reply to say, action taken). Never sends, deletes or pays."""
     t = re.sub(r"[^\w\s'.-]", " ", text.lower()).strip().rstrip(".")
@@ -616,6 +730,8 @@ def handle(text, app_list):
         if opened:
             return f"Opening {opened}.", f"open:{opened}"
         if KNOWN_SITE.fullmatch(name) or re.search(r"\.(com|in|org|net|io|ai|co|dev|app)$", name):  # Chrome, Google it, click the top result
+            if not is_online():
+                return NO_NET_SITE.format(name.title() if name.islower() else name), f"site-offline:{name}"
             title = open_site(name)
             shown = name.title() if name.islower() else name
             return (f"Opening {shown}." if title else f"Here's what Google found for {shown}."), (f"site:{name}" if title else f"google:{name}")
@@ -636,6 +752,7 @@ def handle(text, app_list):
         s["mode"] = mode
         save_settings(s)
         if mode == "offline":
+            threading.Thread(target=warm_offline_brain, daemon=True).start()
             return "Offline mode. I'll answer with the model on this laptop.", "mode:offline"
         if not gemini_available():
             return "Online mode is on, but Gemini isn't connected yet. Sign in to the Gemini CLI or add a key.", "mode:auto"
@@ -701,6 +818,12 @@ class Pluto:
         self.web_agent = agent_mod.Agent(**hooks)        # websites: fast and precise (reads the page itself)
         self.desk_agent = desktop.DesktopAgent(**hooks)  # anything else on the laptop: screenshot + mouse/keyboard + PowerShell
         self.web_agent.partner, self.desk_agent.partner = self.desk_agent, self.web_agent  # stuck? the other tries another way
+        import local_agent
+        self.local_agent = local_agent.LocalAgent(**hooks)  # no internet or no key: the model on this laptop does tasks
+        self.local_agent.model, self.local_agent.ensure_ollama = brain_model, ensure_ollama
+        self.web_agent.fallback = self.desk_agent.fallback = self.local_agent  # the internet drops mid-task: carry on offline
+        agent_mod.ON_OFFLINE = mark_offline
+        threading.Thread(target=watch_network, args=(self.quit,), daemon=True).start()
         import builder
         self.builder = builder.Builder(**hooks)  # ideas -> designed, coded, tested (and deployed if you say so)
         self.agent = self.web_agent
@@ -966,21 +1089,39 @@ class Pluto:
         threading.Thread(target=self.run_command, args=(text,), daemon=True).start()
 
     def _start_task(self, task, kind, online):
-        """Hand a job to Pluto's hands: the browser agent (websites) or the desktop agent (everything else).
-        Either one hands over to the other if it gets stuck."""
-        if not online:
-            if not gemini_key():
-                return "[calm] To do tasks for you, I need my online service. Please add a Gemini key in Pluto Control, Settings.", "agent:nokey"
-            return "[sympathetic] I'd love to, but I need the internet for that. Please check your connection.", "agent:offline"
-        if self._busy_agent():  # one job at a time: this one goes next in line
-            self.queue.append((task, kind))
+        """Hand a job to Pluto's hands: the browser agent (websites) or the desktop agent (everything else), each able
+        to hand over to the other; with no internet or no key, the offline helper (the model on this laptop)."""
+        busy = self._busy_agent()
+        if busy:  # one job at a time: this one goes next in line (unless it's the same job again)
+            now = time.time()
+            self.queue = [q for q in self.queue if now - q["t"] < QUEUE_TTL]
+            if same_task(task, busy.task_text):
+                return "[warm] I'm already doing that. I'll tell you as soon as it's done.", "agent:already"
+            if any(same_task(task, q["task"]) for q in self.queue):
+                return "[warm] That one's already next in line.", "agent:queued"
+            self.queue.append({"task": task, "kind": kind, "t": now})
             return "[warm] Sure, I'll do that right after I finish what I'm doing now.", "agent:queued"
+        return self._launch(task, kind, online)
+
+    def _launch(self, task, kind, online):
+        if not online and kind == "build":
+            return ("[calm] Building apps needs my online brain. " + ("Please add a Gemini key in Pluto Control, Settings, "
+                    "and I'll build it." if not gemini_available() else "Ask me again once the internet's back.")), "agent:offline"
         task, kind = self._app_or_web(task, kind)
-        self.agent = {"web": self.web_agent, "build": self.builder}.get(kind, self.desk_agent)
+        if not online and kind == "web" and not is_online():
+            return ("[sympathetic] That one needs a website, and there's no internet right now. I can still do things in "
+                    "your apps, files and settings."), "agent:offline"
+        if online:
+            self.agent = {"web": self.web_agent, "build": self.builder}.get(kind, self.desk_agent)
+        else:
+            self.agent, kind = self.local_agent, "offline"
         self.agent.start(task)
-        RECENT_TASKS.append((time.time(), {"web": "in their Chrome", "build": "building"}.get(kind, "on the desktop"), task))
+        RECENT_TASKS.append((time.time(), {"web": "in their Chrome", "build": "building", "offline": "on the laptop, offline"
+                                           }.get(kind, "on the desktop"), task))
         if kind == "build":
             return "[excited] Ooh, I love this idea! I'll plan it, build it and test it, and keep you posted.", "agent:build"
+        if kind == "offline":
+            return "[happy] On it, with my offline brain. I'll tell you when it's done.", "agent:offline-task"
         return "[happy] On it! I'll tell you when it's done.", f"agent:{kind}"
 
     def _app_or_web(self, task, kind):
@@ -994,10 +1135,13 @@ class Pluto:
         name = m.group(1)
         if IN_BROWSER.search(task):
             return task, "web"
+        if WINDOW_JOB.match(task):
+            return task, "desk"  # its window (close, minimise...), not something inside it
         app = apps.find(name, self.app_list, 70)
         if app:
             log("task uses the installed app", app["name"])
-            return task + f" (Use the {app['name']} app installed on this PC: open it with open_app, then do it there.)", "desk"
+            return task + (f" (Do it in the {app['name']} app on this PC, not its website: open_app opens it, or brings it "
+                           f"to the front if it's already open.)"), "desk"
         log("app not installed, using the website", name)
         return task + f" ({name.title()} isn't installed on this PC: use its website in Chrome.)", "web"
 
@@ -1007,26 +1151,38 @@ class Pluto:
         opened = apps.open_app(name, self.app_list)
         if opened:
             return f"Opening {opened}.", f"open:{opened}"
+        if not is_online():
+            return NO_NET_SITE.format(name), f"site-offline:{name}"
         title = open_site(name)
         return (f"Opening {name}." if title else f"Here's what Google found for {name}."), f"site:{name}"
 
     def _busy_agent(self):
         """The agent whose task is running now (or None)."""
         return next((a for a in (getattr(self, "web_agent", None), getattr(self, "desk_agent", None),
-                                 getattr(self, "builder", None)) if a is not None and a.busy), None)
+                                 getattr(self, "builder", None), getattr(self, "local_agent", None))
+                     if a is not None and a.busy), None)
+
+    def _online_now(self):
+        return settings().get("mode", "auto") != "offline" and gemini_available() and is_online()
 
     def _work_queue(self):
         """Start tasks you asked for while Pluto was busy, one after another."""
         while not self.quit.wait(2):
             if self.queue and not self._busy_agent():
-                task, kind = self.queue.pop(0)
-                task, kind = self._app_or_web(task, kind)
-                log("starting the next task in line", task[:200])
-                self.agent = {"web": self.web_agent, "build": self.builder}.get(kind, self.desk_agent)
-                self.agent.start(task)
+                q = self.queue.pop(0)
+                if time.time() - q["t"] > QUEUE_TTL:
+                    log("dropped a task that waited too long", q["task"][:200])
+                    continue
+                log("starting the next task in line", q["task"][:200])
+                reply, action = self._launch(q["task"], q["kind"], self._online_now())
+                if not self._busy_agent():  # it couldn't start (e.g. it needs the internet): say why
+                    self.notify(reply)
 
     def _look(self, question, online):
         """Pluto looks at your screen and answers about it: Gemini, or the offline model (it can see images too)."""
+        import desktop
+        if desktop.screen_locked():
+            return "[calm] Your laptop's locked, so all I can see is the lock screen. Unlock it and ask me again.", "screen:locked"
         ans = self.desktop.describe(question) if online else None
         return (ans, "screen:gemini") if ans else (describe_offline(self.desktop, question), "screen:offline")
 
@@ -1063,19 +1219,24 @@ class Pluto:
             self.ui.show("listening")
             return
         self.ui.show("thinking", text)
-        online = settings().get("mode", "auto") != "offline" and gemini_available() and is_online()
         busy = self._busy_agent()
+        # Instant commands (volume, windows, tabs, brightness, Wi-Fi...): done at once, no AI, no internet. While a task
+        # is using the screen, ones that would get in its way are left to the brain.
+        fast = quick.handle(text, self.app_list, busy=bool(busy), log=log)
+        online = self._online_now()
         # While a task runs, the brain hears everything (it knows the task's progress): questions about it, changes to it
         # ("don't close Claude"), or a new job for afterwards. Keyword shortcuts would miss all of that.
-        kind = None if busy else task_kind(t)
+        kind = None if (busy or fast) else task_kind(t)
         filler = None
-        screen = bool(SCREEN_Q.search(t)) and not SCREEN_ACTION.match(t)
-        if not quiet and self.mouth:  # a slow answer gets a natural "Hmm, let me think." (or "Let me take a look.")
+        screen = not fast and bool(SCREEN_Q.search(t)) and not SCREEN_ACTION.match(t)
+        if not fast and not quiet and self.mouth:  # a slow answer gets a natural "Hmm, let me think." (or "Let me take a look.")
             filler = threading.Timer(1.0 if screen else 1.6, self._thinking_aloud, args=(turn, LOOKING if screen else THINKING))
             filler.daemon = True
             filler.start()
         try:
-            if screen:  # "what's on my screen?", "look at this", "check out this video"
+            if fast:
+                reply, action = fast
+            elif screen:  # "what's on my screen?", "look at this", "check out this video"
                 reply, action = self._look(text, online)
                 remember(text, reply)
             elif kind and not QUIT.search(t):
@@ -1099,6 +1260,7 @@ class Pluto:
                 if (guide or stop) and busy:  # about the running task: change it, or stop it
                     if stop:
                         busy.stop()
+                        self.queue.clear()  # "stop" means stop: nothing waiting in line starts afterwards either
                         reply, action = (said if re.search(r"[A-Za-z]", voice.clean(said)) else "[calm] Okay, stopping it."), "agent:stop"
                     else:
                         busy.guide(guide.group(1).strip())
@@ -1117,7 +1279,8 @@ class Pluto:
                     reply, action = self._start_task(task, "build" if which == "build" else "desk" if which.startswith("desk") else "web", online)
                 elif action.startswith("brain") and OPENING.search(voice.clean(reply)[:120]):
                     reply, action = self._open_now(OPENING.search(voice.clean(reply)[:120]).group(1))
-                elif action.startswith("brain") and PROMISE.search(voice.clean(reply)[:120]) and online:
+                elif action.startswith("brain") and PROMISE.search(voice.clean(reply)[:120]) and not busy and \
+                        (online or task_kind(t)):
                     log("brain promised but didn't act: doing it", text[:200])
                     reply, action = self._start_task(text, "web" if WEB_WORDS.search(t) else "desk", online)
         finally:
@@ -1128,7 +1291,7 @@ class Pluto:
             return
         plain = voice.clean(reply)
         log(f"heard: {text}", action, plain)
-        if action.split(":")[0] in ("open", "close", "site", "google", "youtube", "time", "date", "mode", "agent"):
+        if action.split(":")[0] in ("open", "close", "site", "google", "youtube", "time", "date", "mode", "agent", "quick"):
             remember(text, plain)  # quick actions join the conversation too: "open WhatsApp", then "open STME group"
         if reply:
             self.ui.show("speaking", plain)

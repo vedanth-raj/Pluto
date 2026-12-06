@@ -95,6 +95,49 @@ def foreground():
     return buf.value
 
 
+_u32 = ctypes.WinDLL("user32")  # own copies, so these argtypes don't change the shared user32/kernel32 objects
+_k32 = ctypes.WinDLL("kernel32")
+_u32.OpenInputDesktop.restype = wt.HANDLE
+_u32.OpenInputDesktop.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+_u32.CloseDesktop.argtypes = [wt.HANDLE]
+_u32.GetUserObjectInformationW.argtypes = [wt.HANDLE, ctypes.c_int, ctypes.c_void_p, wt.DWORD, ctypes.POINTER(wt.DWORD)]
+_u32.GetForegroundWindow.restype = wt.HWND
+_u32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
+_k32.OpenProcess.restype = wt.HANDLE
+_k32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+_k32.QueryFullProcessImageNameW.argtypes = [wt.HANDLE, wt.DWORD, wt.LPWSTR, ctypes.POINTER(wt.DWORD)]
+_k32.CloseHandle.argtypes = [wt.HANDLE]
+
+
+def _front_process():
+    """File name of the program that owns the window in front ('' if unknown)."""
+    pid = wt.DWORD(0)
+    _u32.GetWindowThreadProcessId(_u32.GetForegroundWindow(), ctypes.byref(pid))
+    hp = _k32.OpenProcess(0x1000, False, pid.value)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not hp:
+        return ""
+    try:
+        buf, n = ctypes.create_unicode_buffer(400), wt.DWORD(400)
+        return os.path.basename(buf.value).lower() if _k32.QueryFullProcessImageNameW(hp, 0, buf, ctypes.byref(n)) else ""
+    finally:
+        _k32.CloseHandle(hp)
+
+
+def screen_locked():
+    """True while Windows shows the lock or sign-in screen: clicks and typing can't reach your apps then."""
+    d = _u32.OpenInputDesktop(0, False, 0x0100)  # DESKTOP_SWITCHDESKTOP
+    if not d:
+        return True  # the secure sign-in desktop
+    try:
+        name = ctypes.create_unicode_buffer(64)
+        _u32.GetUserObjectInformationW(d, 2, name, ctypes.sizeof(name), None)  # UOI_NAME
+        if name.value and name.value.lower() != "default":
+            return True
+    finally:
+        _u32.CloseDesktop(d)
+    return _front_process() == "lockapp.exe"  # the lock screen picture (any language)
+
+
 def _cloaked(h):
     """Hidden-but-'visible' windows (suspended Store apps, other desktops) are cloaked by Windows."""
     v = ctypes.c_int(0)
@@ -105,22 +148,49 @@ def _cloaked(h):
     return v.value != 0
 
 
-def open_windows():
-    """Titles of the open windows, front to back (Pluto's own windows left out)."""
-    titles = []
+NOT_APPS = {"Program Manager", "Pluto", "NVIDIA GeForce Overlay", "Windows Input Experience", "Task Switching"}
+
+
+def app_windows():
+    """(window, title) of the open app windows, front to back (Pluto's own windows and overlays left out)."""
+    out = []
 
     @ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
     def cb(h, _):
         ex = user32.GetWindowLongW(h, -20)  # GWL_EXSTYLE: tool windows and click-through overlays aren't apps
         if user32.IsWindowVisible(h) and not _cloaked(h) and not ex & 0x80 and not ex & 0x08000000 and \
-                not user32.GetWindow(h, 4):  # GW_OWNER: pop-ups belong to another window
+                not ex & 0x20 and not user32.GetWindow(h, 4):  # GW_OWNER: pop-ups belong to another window
             b = ctypes.create_unicode_buffer(200)
             user32.GetWindowTextW(h, b, 200)
-            if b.value and b.value not in ("Program Manager", "Pluto") and not b.value.startswith("Pluto"):
-                titles.append(b.value)
+            if b.value and b.value not in NOT_APPS and not b.value.startswith("Pluto"):
+                out.append((h, b.value))
         return True
     user32.EnumWindows(cb, 0)
-    return titles[:20]
+    return out
+
+
+def open_windows():
+    """Titles of the open windows, front to back (Pluto's own windows left out)."""
+    return [t for _, t in app_windows()][:20]
+
+
+def front_window():
+    """(window, title) of the app you're looking at: the one in front if it's an app, else the topmost app window
+    that isn't minimised. Never Pluto's own glow, bar or panel. (None, '') if there is none."""
+    wins = app_windows()
+    fg = user32.GetForegroundWindow()
+    for h, t in wins:
+        if h == fg and not user32.IsIconic(h):
+            return h, t
+    for h, t in wins:
+        if not user32.IsIconic(h):
+            return h, t
+    return None, ""
+
+
+def app_of(title):
+    """'Inbox - Gmail - Google Chrome' -> 'Google Chrome' (the app's name, not the page or chat)."""
+    return (title or "").rsplit(" - ", 1)[-1].strip()[:40] or "that window"
 
 
 def app_names():
@@ -186,6 +256,8 @@ VK = {"ctrl": 0x11, "control": 0x11, "alt": 0x12, "shift": 0x10, "win": 0x5B, "w
       "tab": 0x09, "esc": 0x1B, "escape": 0x1B, "backspace": 0x08, "delete": 0x2E, "del": 0x2E, "space": 0x20, "up": 0x26,
       "down": 0x28, "left": 0x25, "right": 0x27, "home": 0x24, "end": 0x23, "pageup": 0x21, "pagedown": 0x22}
 VK.update({f"f{i}": 0x6F + i for i in range(1, 13)})
+VK.update({"prtsc": 0x2C, "printscreen": 0x2C, "insert": 0x2D, "volumeup": 0xAF, "volumedown": 0xAE, "volumemute": 0xAD,
+           "playpause": 0xB3, "nexttrack": 0xB0, "prevtrack": 0xB1, "mediastop": 0xB2})
 
 
 def press(combo):
@@ -256,6 +328,12 @@ def bring_to_front(words, wait=0.0):
         time.sleep(0.25)
     if not h:
         return False
+    to_front(h)
+    return any(w in foreground().lower() for w in words)
+
+
+def to_front(h):
+    """Restore a window if it's minimised and put it in front, like clicking it in the taskbar."""
     if user32.IsIconic(h):
         user32.ShowWindow(h, 9)  # SW_RESTORE
     fg = user32.GetForegroundWindow()
@@ -265,7 +343,6 @@ def bring_to_front(words, wait=0.0):
     user32.BringWindowToTop(h)
     user32.AttachThreadInput(me, them, False)
     time.sleep(0.15)
-    return any(w in foreground().lower() for w in words)
 
 
 def close_window(name):
@@ -275,6 +352,61 @@ def close_window(name):
         return False
     user32.PostMessageW(h, 0x0010, 0, 0)  # WM_CLOSE
     return True
+
+
+def find_app(name):
+    """(window, title) of an open app by its spoken name: every word of the name must be in the window's title, and a
+    match in the app part ('... - WhatsApp') wins over one in a page or document name. (None, '') if it isn't open."""
+    try:
+        import apps
+        name = apps.MISHEARD.get(apps._n(name), name)  # "cloud" -> claude
+    except Exception:
+        pass
+    words = title_words(name)
+    best = (None, "", -1)
+    for h, t in app_windows():
+        tl = t.lower()
+        if all(w in tl for w in words):
+            score = 2 if all(w in app_of(t).lower() for w in words) else 1
+            if score > best[2]:
+                best = (h, t, score)
+    return best[0], best[1]
+
+
+def window_op(op, name=""):
+    """minimize / maximize / restore / close / front, for an app by name, or (no name) the window you're looking at.
+    Returns the app's name, or None when there's no such window. Closing works like its X (it may ask to save)."""
+    h, title = find_app(name) if name else front_window()
+    if not h:
+        return None
+    if op == "minimize":
+        user32.ShowWindow(h, 6)  # SW_MINIMIZE
+    elif op == "maximize":
+        user32.ShowWindow(h, 3)  # SW_MAXIMIZE
+        to_front(h)
+    elif op == "restore":
+        user32.ShowWindow(h, 9)  # SW_RESTORE
+        to_front(h)
+    elif op == "close":
+        user32.PostMessageW(h, 0x0010, 0, 0)  # WM_CLOSE
+    elif op == "front":
+        to_front(h)
+    else:
+        raise ValueError(f"unknown window action {op}")
+    return app_of(title)
+
+
+class _POWER(ctypes.Structure):
+    _fields_ = [("ac", ctypes.c_ubyte), ("flag", ctypes.c_ubyte), ("percent", ctypes.c_ubyte), ("saver", ctypes.c_ubyte),
+                ("life", wt.DWORD), ("full", wt.DWORD)]
+
+
+def battery():
+    """{'percent', 'charging', 'minutes_left'} from Windows (instant, offline), or None on a PC without a battery."""
+    s = _POWER()
+    if not kernel32.GetSystemPowerStatus(ctypes.byref(s)) or s.percent == 255 or s.flag & 128:
+        return None
+    return {"percent": s.percent, "charging": s.ac == 1, "minutes_left": None if s.life == 0xFFFFFFFF else s.life // 60}
 
 
 def open_visibly(name, app=None, log=lambda *a: None):
@@ -527,6 +659,25 @@ class DesktopAgent(browser_agent.Agent):
     def _ensure_page(self):
         self.page = None
         self.typed_into = ""  # each task starts with nothing typed
+
+    def _ready(self, minutes=3):
+        """The laptop is locked: say so once, then wait (a few minutes at most) for you to unlock it.
+        False if it stayed locked or you stopped the task."""
+        if not screen_locked():
+            return True
+        self.log("agent", "the laptop is locked: waiting for it to be unlocked")
+        self.now_doing = "waiting for you to unlock the laptop"
+        self.progress("Waiting for you to unlock the laptop")
+        self.say("[calm] Your laptop's locked. Unlock it, and I'll carry on.")
+        end = time.time() + minutes * 60
+        while time.time() < end:
+            if self.cancel.wait(1):
+                return False
+            if not screen_locked():
+                self.cancel.wait(1.5)  # the desktop takes a moment to come back
+                self.now_doing = "carrying on"
+                return True
+        return False
 
     def _observe(self):
         shot, w, h = capture(1280)

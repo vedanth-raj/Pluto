@@ -28,7 +28,8 @@ A free, private voice assistant for Windows that listens, understands what you m
 | **Builds your ideas** | "Build me a habit tracker website": Pluto designs it, writes the code, runs and tests it, and opens it for you. Publishing only after your yes. |
 | **Sees your screen** | "What do you think of this?" Pluto looks and answers. |
 | **Remembers** | "Remember that I like dark mode." Passwords and numbers are never kept. |
-| **Works offline** | Setup picks the best local AI model for your PC. |
+| **Works offline** | No internet? Pluto still does things on your screen (opens apps and chats, ticks boxes, types, changes settings) with an AI model on your laptop. Setup picks the best one for your PC. |
+| **Instant commands** | Volume, brightness, media, windows, tabs, Wi-Fi, Bluetooth, night light, dark mode, battery: done in under a second, with no AI and no internet. |
 | **Hears you clearly** | On NVIDIA graphics, a large speech model runs on the GPU in about half a second. |
 
 ## Pluto Control
@@ -80,7 +81,7 @@ Optional: an NVIDIA graphics card (faster, more accurate listening) and a free G
 
 ## Things to try
 
-"Open WhatsApp" · "Open the Design team group" · "What's on my screen?" · "Check my latest emails" · "Find my resume and open it" · "Turn on Bluetooth" · "Build me a habit tracker" · "What are you doing?" · "Don't close Claude" (while a task runs) · "Stop the task" · "Go offline" · "Bye"
+"Open WhatsApp" · "Open the Design team group" · "Set the volume to 40" · "Minimise this window" · "Turn on night light" · "What's on my screen?" · "Check my latest emails" · "Find my resume and open it" · "Turn on Bluetooth" · "Build me a habit tracker" · "What are you doing?" · "Don't close Claude" (while a task runs) · "Stop the task" · "Go offline" · "Bye"
 
 ## Website
 
@@ -102,6 +103,8 @@ Run from source with Python 3.12 and the packages in `installer/requirements.txt
 | `assistant.py` | Pluto: wake word, conversation, the brain (Gemini online, local Qwen offline), routing |
 | `voice.py` | Ears (faster-whisper, GPU when available), voice with moods (Kokoro), talking over Pluto |
 | `agent.py`, `desktop.py` | Hands: the browser agent (your Chrome) and the desktop agent (mouse, keyboard, PowerShell) |
+| `local_agent.py`, `uia.py` | The offline helper: does screen tasks with the local model, reading windows through Windows UI Automation |
+| `quick.py` | Instant commands (volume, windows, tabs, media, brightness, switches), no AI needed |
 | `builder.py` | Turns ideas into working projects |
 | `control.py`, `control.html` | Pluto Control, served only on `127.0.0.1` with a secret token |
 | `overlay.py` | The glowing screen edge and the "Ask Pluto" bar |
@@ -109,6 +112,14 @@ Run from source with Python 3.12 and the packages in `installer/requirements.txt
 | `micguard.py` | Closes the mic while another app uses it |
 | `pluto-bridge-extension/` | Optional Chrome extension so tasks run in your own Chrome |
 | `installer/` | Setup, uninstall, requirements |
+
+## What's new in 1.2
+
+- **Tasks work offline.** With no internet (or no Gemini key), Pluto does screen tasks with the AI model on your laptop instead of asking for a connection: open a WhatsApp chat, tick a box, type a message, change a setting. If the internet drops mid-task, it carries on offline.
+- **Instant commands.** Volume, brightness, media keys, minimise/close/switch windows, tabs, Wi-Fi, Bluetooth, airplane mode, night light, dark mode and battery: under a second, no AI.
+- **No more repeats.** Asking for the same thing twice doesn't run it twice, "stop" also clears anything waiting in line, and a task that's stuck stops instead of looping.
+- **Faster offline answers.** A shorter offline prompt (about twice as fast), the model is kept warm, and a lost connection is noticed at once instead of after a long wait.
+- Pluto Control says which offline model suits which PC.
 
 ## What's new in 1.1
 

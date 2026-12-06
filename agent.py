@@ -99,6 +99,7 @@ DECLS = [
 FAILED = re.compile(r"\b(couldn't|could not|can't|cannot|unable|wasn't able|was not able|not possible|failed)\b", re.I)
 OFFLINE_MSG = "I can't reach my online service right now. Please try again in a minute."
 NO_KEY_MSG = "[calm] To do tasks for you, I need my online service. Please add a Gemini key in Pluto Control, Settings."
+LOCKED_MSG = "The laptop stayed locked, so I couldn't do it. Unlock it and ask me again."
 TECHNICAL = re.compile(r"error|exception|gemini|http|winerror|errno|timed? ?out|connection|refused|traceback|kept failing|"
                        r"stuck repeating|ran out of steps|\bnone\b|[{}\[\]<>_]|\(\w+\)", re.I)
 
@@ -112,6 +113,19 @@ def friendly(why):
         return "Sorry, I couldn't get that done this time. Could you try again in a minute, or tell me another way to do it?"
     return why  # the agent's own explanation (what it tried, and what you can do)
 NO_WHY = {"done", "say", "ask_user", "use_desktop", "use_browser"}
+
+
+def loose_sig(name, args):
+    """A step's gist: the action and what it acts on, with clicks rounded to about 4% of the screen, so 'click the
+    search box at 412,88' and 'click the search box at 415,90' count as the same step."""
+    def num(v):
+        try:
+            return round(float(v) / 40)
+        except (TypeError, ValueError):
+            return None
+    what = next((str(args[k]) for k in ("target", "eid", "url", "name", "keys", "key", "text", "command", "option")
+                 if args.get(k) not in (None, "")), "")
+    return name, " ".join(what.lower().split())[:60], num(args.get("x")), num(args.get("y"))
 
 
 def with_why(decls):
@@ -160,6 +174,24 @@ def soonest(order):
     return min(_COOL.get(m, 0) for m in order)
 
 
+class Offline(RuntimeError):
+    """The internet is down (Google can't be reached): the offline helper carries on, or Pluto says so at once."""
+
+
+ON_OFFLINE = lambda: None  # noqa: E731  (Pluto plugs in 'mark me offline', so its next answer skips the internet at once)
+
+
+def net_down():
+    """A request failed without an answer from Google: is the internet itself down? (a 2-second check)"""
+    import socket
+    try:
+        socket.create_connection(("generativelanguage.googleapis.com", 443), timeout=2).close()
+        return False
+    except OSError:
+        ON_OFFLINE()
+        return True
+
+
 def think_text(prompt, log=lambda *a: None, max_tokens=1200, smart=True):
     """Plain-text answer. smart=True: a thinking model first (careful, slower); False: the fast model first."""
     key = gemini_key()
@@ -182,6 +214,8 @@ def think_text(prompt, log=lambda *a: None, max_tokens=1200, smart=True):
             cool(model, 60 if e.code == 429 else 20)
         except (OSError, KeyError, ValueError) as e:
             log("agent think", model, repr(e)[:60])
+            if isinstance(e, OSError) and net_down():
+                return ""  # no internet: no point trying the other models
             cool(model, 20)
     return ""
 
@@ -260,6 +294,7 @@ class Agent:
         self.status_text, self.page, self.browser = "idle", None, None
         self.elements, self.last_url = {}, ""
         self.partner = None   # the other agent (browser <-> desktop): either can hand the task over
+        self.fallback = None  # the offline helper: carries on if the internet drops in the middle of a task
         self.refused = False  # the user said no to something: don't retry the task another way
         # What Pluto can tell you about the task: the task, the plan, what it has done, what it is doing now
         self.task_text, self.plan_text, self.now_doing, self.started_at = "", "", "", 0.0
@@ -274,7 +309,7 @@ class Agent:
 
     def report(self):
         """The task in plain words: for 'what are you doing?' and 'what's your approach?'."""
-        a = next((x for x in (self, self.partner) if x is not None and x.now_doing and x.started_at), self)
+        a = next((x for x in (self, self.partner, self.fallback) if x is not None and x.now_doing and x.started_at), self)
         mins = (time.time() - a.started_at) / 60 if a.started_at else 0
         return {"task": a.task_text, "plan": a.plan_text[:900], "doing_now": a.now_doing, "done_so_far": list(a.story)[-6:],
                 "minutes": round(mins, 1), "using": "your Chrome" if a.kind == "browser" else a.kind,
@@ -287,7 +322,7 @@ class Agent:
     def start(self, task):
         if self.busy:
             return False
-        for a in (self, self.partner):
+        for a in (self, self.partner, self.fallback):
             if a:
                 a.cancel.clear()
                 a.refused = False
@@ -299,9 +334,20 @@ class Agent:
         return True
 
     def stop(self):
-        self.cancel.set()
-        if self.partner:
-            self.partner.cancel.set()
+        for a in (self, self.partner, self.fallback):
+            if a:
+                a.cancel.set()
+
+    def _ready(self):
+        """Can the agent act now? The browser works in Chrome directly; the desktop agents wait while the laptop is locked."""
+        return True
+
+    def _not_ready(self):
+        """After _ready() said no: stopped by you (you're told), or the laptop stayed locked (hand back why)."""
+        if self.cancel.is_set():
+            self.notify("Okay, I stopped the task.")
+            return None
+        return {"failed": LOCKED_MSG, "final": True}
 
     # ---- browser ----
     def _ensure_page(self):
@@ -509,7 +555,7 @@ class Agent:
                                              data=json.dumps(body).encode(),
                                              headers={"Content-Type": "application/json", "x-goog-api-key": key})
                 try:
-                    with urllib.request.urlopen(req, timeout=40) as r:
+                    with urllib.request.urlopen(req, timeout=30 if model in SMART_MODELS else 20) as r:
                         return json.load(r)["candidates"][0]["content"]
                 except urllib.error.HTTPError as e:
                     self.log("agent gemini", model, e.code)
@@ -518,6 +564,8 @@ class Agent:
                     cool(model, 60 if e.code == 429 else 20)
                 except (OSError, KeyError, ValueError) as e:
                     self.log("agent gemini", model, repr(e)[:80])
+                    if isinstance(e, OSError) and net_down():
+                        raise Offline("can't reach Google: the internet is down")  # no waiting: carry on offline
                     cool(model, 20)
             if not told:
                 self.progress("Still working on it…")
@@ -545,12 +593,24 @@ class Agent:
             while True:
                 try:
                     out = agent._run(task, notes)
+                except Offline as e:
+                    self.log("agent: no internet", agent.kind, str(e)[:120])
+                    out = {"offline": True}
                 except Exception as e:
                     self.log("agent failed", agent.kind, repr(e)[:200])
                     offline = "Gemini" in str(e)  # the online service is down or at its limit: no point trying another way
                     out = {"failed": OFFLINE_MSG if offline else "", "final": offline}
                 finally:
                     agent._release()  # stop controlling your tab; it stays open for you to see
+                if out and out.get("offline"):  # the internet dropped mid-task: the offline helper carries on from here
+                    if self.fallback is not None and agent is not self.fallback and not self.cancel.is_set():
+                        notes.append("The online helper was interrupted because the internet dropped. Carry on from what's "
+                                     "on screen now; don't redo steps that are already done.")
+                        self.log("agent hands over", f"{agent.kind} -> {self.fallback.kind}", "no internet")
+                        self.progress("No internet: carrying on offline")
+                        agent = self.fallback
+                        continue
+                    out = {"failed": OFFLINE_MSG, "final": True}
                 if not out:
                     return  # finished (or stopped), and you've been told
                 why = out.get("note") or out.get("failed") or ""
@@ -566,7 +626,7 @@ class Agent:
                 return
         finally:
             self.status_text = "idle"
-            for a in (self, self.partner):
+            for a in (self, self.partner, self.fallback):
                 if a is not None:
                     a.now_doing, a.started_at = "", 0.0
 
@@ -592,10 +652,13 @@ class Agent:
                        + plan + "\nIf an approach fails twice, step back and try a different one. Verify each result on the "
                        "next screenshot before moving on.")
         history, recent, errors, smart = [], collections.deque(maxlen=8), 0, False
+        similar = collections.deque(maxlen=8)
         for step in range(self.max_steps):
             if self.cancel.is_set():
                 self.notify("Okay, I stopped the task.")
                 return None
+            if not self._ready():
+                return self._not_ready()
             try:
                 info, text, shot = self._observe()
             except Exception as e:  # tab closed, connection dropped...: reconnect and carry on
@@ -666,6 +729,8 @@ class Agent:
                 return {"note": str(args.get("note", "")) or "it needs the other agent"}
             sig = (name, json.dumps(args, sort_keys=True))
             recent.append(sig)
+            near = loose_sig(name, args)  # the same step in other words (a few pixels off, a different 'why')
+            similar.append(near)
             try:
                 result = self._do(name, args, task)
                 errors = 0
@@ -684,11 +749,12 @@ class Agent:
                     result["note"] = "The page was reopened as a new blank tab: navigate again."
             if "error" in result:
                 smart = True
-            if recent.count(sig) >= 2 and name not in ("wait", "wait_for_text", "scroll", "read_page"):
+            again = max(recent.count(sig), similar.count(near) - 1)  # a near-repeat counts once it happens a third time
+            if again >= 2 and name not in ("wait", "wait_for_text", "scroll", "read_page"):
                 smart = True
                 result["note"] = ("You already did exactly this. Check the element's current state in the list; "
                                   "if it is already done, move on; otherwise try a different action.")
-            if recent.count(sig) >= 4 and name not in ("scroll", "wait", "wait_for_text", "read_page"):
+            if again >= 4 and name not in ("scroll", "wait", "wait_for_text", "read_page"):
                 return {"failed": f"it got stuck repeating the same step ({name})"}
             history.append({"role": "user", "parts": [{"functionResponse": {"name": name, "response": result}}]})
         return {"failed": "it ran out of steps"}

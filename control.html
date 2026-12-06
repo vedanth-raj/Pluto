@@ -288,7 +288,8 @@ $("search").oninput=()=>{clearTimeout(searchT);searchT=setTimeout(loadList,250)}
 $("newchat").onclick=async()=>{await api("/api/session",{action:"new"});closeSheets();backToNow();$("q").focus();toast("New chat")};
 $("clearall").onclick=async()=>{if(!confirm("Delete all your saved chats? This can't be undone."))return;await api("/api/history",{action:"clear"});backToNow();loadList();toast("History cleared")};
 $("gear").onclick=()=>{$("name").value=st.user_name&&st.user_name!=="friend"?st.user_name:"";const sel=$("model");sel.replaceChildren();
-  for(const m of st.models||[]){const o=el("option","",m);o.selected=m===st.offline_model;sel.appendChild(o)}
+  const hint={"qwen3.5:0.8b":"smallest, quickest","qwen3.5:2b":"small and quick","qwen3.5:4b":"balanced, good for most laptops","qwen3.5:9b":"smartest, needs an 8 GB graphics card"};
+  for(const m of st.models||[]){const o=el("option","",hint[m]?m+"  ("+hint[m]+")":m);o.value=m;o.selected=m===st.offline_model;sel.appendChild(o)}
   $("startup").checked=!!st.startup;$("savehist").checked=st.save_history!==false;$("gkey").value="";
   for(const b of document.querySelectorAll("#theme button"))b.classList.toggle("on",b.dataset.t===(st.theme||"system"));
   $("verT").textContent="Pluto "+(st.version||"")+(updInfo&&updInfo.update?" · version "+updInfo.latest+" is ready":"");

@@ -24,7 +24,8 @@ $Stage = Join-Path $Dist "Pluto-Setup"
 $Zip = Join-Path $Dist "Pluto-Setup.zip"
 
 $AppFiles = "assistant.py", "voice.py", "micguard.py", "apps.py", "overlay.py", "agent.py", "desktop.py",
-            "bridge.py", "cdp.py", "control.py", "control.html", "sessions.py", "builder.py", "pluto.ico"
+            "bridge.py", "cdp.py", "control.py", "control.html", "sessions.py", "builder.py", "uia.py", "quick.py",
+            "local_agent.py", "pluto.ico"
 $ExtFiles = "manifest.json", "bg.js"
 $InstAppFiles = "requirements.txt", "uninstall.ps1", "me.template.md"
 $TopFiles = "setup.ps1", "Setup Pluto.cmd", "README.txt"
@@ -70,6 +71,13 @@ foreach ($f in $files | Where-Object { $_.Extension -ne ".ico" }) {
 foreach ($f in $files | Where-Object { $_.Extension -eq ".py" }) {
     $raw = [IO.File]::ReadAllBytes($f.FullName)
     if ($raw -contains 8) { $problems += "hidden backspace character in $($f.Name) (a broken \b)" }
+    # every module of ours that a shipped file imports must be shipped too (else Pluto crashes on start)
+    foreach ($m in [regex]::Matches([IO.File]::ReadAllText($f.FullName), '(?m)^\s*(?:import|from)\s+(\w+)')) {
+        $mod = $m.Groups[1].Value + ".py"
+        if ((Test-Path (Join-Path $Root $mod)) -and -not (Test-Path (Join-Path $Stage "app\$mod"))) {
+            $problems += "$($f.Name) imports $mod, which isn't in the package (add it to `$AppFiles)"
+        }
+    }
 }
 if ($problems) {
     Write-Host "Build stopped: the package would contain private data." -ForegroundColor Red
