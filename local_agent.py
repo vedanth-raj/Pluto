@@ -64,8 +64,24 @@ How to work:
 
 # "open the STME group chat in WhatsApp", "go to Rahul's chat on Telegram"
 CHAT = re.compile(r"^(?:please\s+)?(?:open|go to|show me|show|find|switch to)\s+(?:the\s+|my\s+)?(?P<name>.+?)(?:'s)?"
-                  r"(?P<kind>\s+(?:group\s+chat|group|chat|conversation|messages))?\s+(?:in|on|from)\s+(?:the\s+)?"
+                  r"(?P<kind>\s+(?:group\s+chats?|group|chats?|conversation|messages))?\s+(?:in|on|from)\s+(?:the\s+)?"
                   r"(?P<app>whatsapp|telegram)\b", re.I)
+# Other ways of saying it, put the CHAT way: "open WhatsApp and go to Mom's chat", "open the chat with Rahul in WhatsApp"
+CHAT_APP_FIRST = re.compile(r"^(?:please\s+)?open\s+(?:my\s+|the\s+)?(?P<app>whatsapp|telegram)(?:\s+app)?\s*,?\s+(?:and\s+)?"
+                            r"(?:then\s+)?(?:go\s+to|open|show\s+me|find)\s+(?P<rest>.+)$", re.I)
+CHAT_WITH = re.compile(r"^(?P<verb>(?:please\s+)?(?:open|go\s+to|show\s+me|show|find|switch\s+to))\s+(?:the\s+|my\s+)?"
+                       r"(?:chat|conversation)\s+with\s+(?P<rest>.+)$", re.I)
+
+
+def chat_words(task):
+    """The task as CHAT reads it (Pluto's note about the app removed)."""
+    t = re.sub(r"\s*\(.*?\)\s*$", "", task.strip()).rstrip(" .")
+    m = CHAT_APP_FIRST.match(t)
+    if m and not re.search(r"\b(?:in|on)\s+(?:whatsapp|telegram)\b|\b(?:and|then|link|links|photo|photos|video|file|document|"
+                           r"call|status|settings?|camera)\b", m.group("rest"), re.I):  # "...and open the link Mom sent": not a chat name
+        t = f"open {m.group('rest')} in {m.group('app')}"
+    m = CHAT_WITH.match(t)
+    return f"{m.group('verb')} {m.group('rest')}" if m else t
 TYPE_TASK = re.compile(r"\b(type|write|enter|fill in|put)\b.+\b(in|into|box|field|bar)\b|^type\b", re.I)
 # "... in the message box": the box the task names
 BOX_IN_TASK = re.compile(r"\b(?:in|into)\s+(?:the\s+|my\s+|this\s+|that\s+|a\s+)?(?P<box>[a-z][\w ]{0,30}?)\s*(?:box|field|bar)\b", re.I)
@@ -248,16 +264,28 @@ class LocalAgent(desktop.DesktopAgent):
         sent = " I haven't sent it." if re.search(r"message|chat|reply|comment", box["name"], re.I) else ""
         return f'Done. I typed "{text[:80]}" in "{box["name"]}".{sent}'
 
+    def _send_chat(self, task, steps):
+        """'Send hi to Mom on WhatsApp': open the chat, type, check and send, reading the screen (chatsend.py).
+        Returns what to say, or None (the model takes over; nothing was typed in a chat)."""
+        import chatsend
+        return chatsend.send(self, task, steps)
+
     def _open_chat(self, task, steps):
         """WhatsApp / Telegram: open the app, search for the chat, click it. Returns a summary, or None (the model takes
         over, knowing what was done)."""
-        m = CHAT.match(re.sub(r"\s*\(.*?\)\s*$", "", task.strip()).rstrip(" ."))
+        m = CHAT.match(chat_words(task))
         if not m:
             return None
         name, app = m.group("name").strip(" '\""), m.group("app")
         full = (name + (" group" if "group" in (m.group("kind") or "").lower() else "")).lower()
         if len(name) < 2 or len(name) > 40:
             return None
+        if app.lower() == "whatsapp":  # the new WhatsApp hides what's in it from UI Automation: read the screen instead
+            import chatsend
+            got = chatsend.open_chat(self, {"name": full, "msg": "", "self": bool(chatsend.SELF.match(name))}, steps)
+            if isinstance(got, tuple):
+                return f"[happy] Done, {got[1]} is open in WhatsApp."
+            return got
         self.now_doing = f"opening {app.title()}"
         self.progress(f"Opening {app.title()}")
         opened = self.open_app(app) if self.open_app else None
@@ -458,7 +486,7 @@ class LocalAgent(desktop.DesktopAgent):
         steps = []  # one line each: what was done, and whether it changed anything
         if not self._ready():  # the laptop is locked and stayed locked (or you stopped the task)
             return self._not_ready()
-        done_fast = self._open_chat(task, steps) or self._quick_type(task, steps)
+        done_fast = self._send_chat(task, steps) or self._open_chat(task, steps) or self._quick_type(task, steps)
         if done_fast:
             self.notify(done_fast)
             return None

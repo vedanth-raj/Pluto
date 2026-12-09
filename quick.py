@@ -40,7 +40,8 @@ SHORTCUTS = {"undo": "ctrl+z", "undo that": "ctrl+z", "redo": "ctrl+y", "copy": 
              "copy it": "ctrl+c", "paste": "ctrl+v", "paste it": "ctrl+v", "paste that": "ctrl+v", "select all": "ctrl+a",
              "save": "ctrl+s", "save it": "ctrl+s", "save this": "ctrl+s", "save the file": "ctrl+s", "full screen": "f11",
              "go full screen": "f11", "exit full screen": "f11", "fullscreen": "f11", "go fullscreen": "f11",
-             "exit fullscreen": "f11", "leave full screen": "f11"}
+             "exit fullscreen": "f11", "leave full screen": "f11", "zoom in": "ctrl+=", "zoom out": "ctrl+-",
+             "reset zoom": "ctrl+0", "reset the zoom": "ctrl+0", "page down": "pagedown", "page up": "pageup"}
 # Settings switches Pluto can flip like a person does: (Settings page, the switch's name as Windows shows it)
 SWITCHES = {"wifi": ("network-wifi", "Wi-Fi"), "bluetooth": ("bluetooth", "Bluetooth"),
             "airplane": ("network-airplanemode", "Airplane mode"), "nightlight": ("display", "Night light")}
@@ -49,9 +50,12 @@ SWITCH_OF = {"wifi": "wifi", "wi fi": "wifi", "internet": "wifi", "bluetooth": "
              "blue light filter": "nightlight"}
 PRIVATE = re.compile(r"pass ?(word|code)|\botp\b|\bpin\b|cvv|card (number|no)|aadh?aar|\bpan\b", re.I)
 
-THIS = r"(?:(?:this|that|the|my|current|currently|active|open|opened|top|front)\s+)*"
-NOUN = r"(?:window|app|application|program|screen|one|thing|page)"
-WHERE = r"(?: (?:on|from|in) (?:my|the|your|this) (?:screen|laptop|desktop|computer|pc))?"
+THIS = r"(?:(?:this|that|the|my|current|currently|active|open|opened|top|front|focused|foreground|selected)\s+)*"
+NOUN = r"(?:window|app|application|program|screen|one|thing|page)(?: (?:window|app|application|program|screen))?"
+WHERE = r"(?: (?:on|from|in) (?:my|the|your|this) (?:screen|laptop|desktop|computer|pc)| in front| on top| at the front)?"
+# A name made only of these words means the window in front, never a window whose title happens to contain them
+FRONTISH = {"this", "that", "the", "my", "current", "currently", "active", "open", "opened", "top", "front", "focused",
+            "foreground", "selected", "window", "app", "application", "program", "screen", "one", "thing", "page", "in", "on"}
 OPS = {"close": "close", "quit": "close", "exit": "close", "shut": "close", "minimize": "minimize", "minimise": "minimize",
        "hide": "minimize", "maximize": "maximize", "maximise": "maximize", "restore": "restore", "unminimize": "restore"}
 OP = r"(close|quit|exit|shut|minimi[sz]e|hide|maximi[sz]e|restore|unminimi[sz]e)"
@@ -112,6 +116,13 @@ def _parse(t, text):
         return "tab", "ctrl+tab"
     if re.fullmatch(r"(?:go to (?:the )?)?(?:previous|last) tab", t):
         return "tab", "ctrl+shift+tab"
+    # every tab of the browser (8 Dec: done tab by tab, it took 2.5 minutes): its windows close, like clicking their X
+    if re.fullmatch(r"close (?:all|every)(?: of)?(?: the| my)?(?: (?:existing|open|opened|current|browser|chrome|google chrome))* "
+                    r"tabs?(?: (?:in|on|of) (?:the |my )?(?:browser|chrome|google chrome))?", t):
+        return "tabs", ("close all", "")
+    m = re.fullmatch(r"(?:switch|go|go back|jump|take me|bring me) to (?:the |my )?(.{2,40}?) tab", t)
+    if m and not re.fullmatch(r"(?:next|previous|last|new|other|first|that|this|another|same|right|left)", m.group(1)):
+        return "tabs", ("find", m.group(1))  # Chrome's own tab search (Ctrl+Shift+A), then Enter
     if re.fullmatch(r"go back(?: a page| to (?:the )?(?:last|previous) page)?|(?:previous|last) page", t):
         return "page", "alt+left"
     if re.fullmatch(r"go forward(?: a page)?|next page", t):
@@ -126,7 +137,8 @@ def _parse(t, text):
     # windows by name: "minimise WhatsApp", "close Spotify"
     m = re.fullmatch(rf"{OP} {THIS}([a-z0-9][\w .'+-]{{0,30}}?)(?: app| application| window| program)?{WHERE}", t)
     if m and not NOT_NAMES.search(m.group(2)):
-        return "window", (_op(m.group(1)), m.group(2).strip())
+        name = m.group(2).strip()
+        return "window", (_op(m.group(1)), "" if set(name.split()) <= FRONTISH else name)
     # sound
     m = re.fullmatch(rf"(?:set |turn |change |put )?(?:the )?(?:volume|sound) (?:to |at )?{NUM}(?: ?%| percent)?", t) or \
         re.fullmatch(rf"(?:set|turn|change|put) (?:the )?(?:volume|sound) (?:up |down )?(?:to |at ){NUM}(?: ?%| percent)?", t)
@@ -176,6 +188,10 @@ def _parse(t, text):
     m = re.fullmatch(r"scroll (up|down)(?: (a bit|a little|more|a lot|to the (?:top|bottom)))?", t)
     if m:
         return "scroll", (m.group(1), m.group(2) or "")
+    m = re.fullmatch(r"(?:scroll|go|jump|take me|move) (?:back |all the way )?(?:up |down )?to the (top|bottom)"
+                     r"(?: of (?:the |this )?(?:page|chat|document|list))?", t)
+    if m:  # "go to the top of the page"
+        return "scroll", ("up" if m.group(1) == "top" else "down", "to the " + m.group(1))
     # Wi-Fi, Bluetooth, airplane mode and night light switches
     sw = r"(wifi|wi fi|bluetooth|internet|airplane mode|aeroplane mode|flight mode|night light|night mode|blue light filter)"
     m = re.fullmatch(rf"(?:turn|switch|put) (on|off) (?:the |my )?{sw}|(?:turn|switch|put) (?:the |my )?{sw} (on|off)|"
@@ -237,7 +253,7 @@ def _op(word):
 
 
 # Things that would get in the way of a task that's running (Pluto's hands are busy with the screen)
-SCREEN_USERS = {"window", "tab", "page", "keys", "front", "scroll", "type", "radio", "settings", "folder"}
+SCREEN_USERS = {"window", "tab", "tabs", "page", "keys", "front", "scroll", "type", "radio", "settings", "folder"}
 
 
 # ---- doing it ----
@@ -316,8 +332,14 @@ def volume(action, amount=None):
 
 
 def _ps(cmd, timeout=10):
-    r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", cmd], capture_output=True, text=True,
-                       timeout=timeout, creationflags=NOWIN)
+    """Its output, or '' if it failed or hung. Error text isn't read: on a desktop PC (no brightness control) Windows
+    writes it in the console's code page, and on a non-English Windows reading it could stop with an error."""
+    try:
+        r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", cmd], stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, text=True, encoding="oem", errors="replace", timeout=timeout,
+                           creationflags=NOWIN)
+    except (OSError, subprocess.SubprocessError):
+        return ""
     return (r.stdout or "").strip()
 
 
@@ -395,6 +417,46 @@ def theme(mode):
     return f"[happy] Done, {mode} mode is on."
 
 
+CHROMIUM = re.compile(r"chrome|edge|brave|opera|vivaldi|arc\b", re.I)  # these have tab search (Ctrl+Shift+A)
+
+
+def _close(h):
+    ctypes.windll.user32.PostMessageW(h, 0x0010, 0, 0)  # WM_CLOSE: like clicking the window's X
+
+
+def tabs(how, name=""):
+    """'close all tabs': the browser's windows close, like clicking their X (Chrome can reopen them from History).
+    'switch to the YouTube tab': the browser's tab search finds it. The browser in front, else the most recent one."""
+    wins = [(h, t) for h, t in desktop.app_windows() if BROWSERS.search(desktop.app_of(t))]
+    if not wins:
+        return "[calm] There's no browser open."
+    h, title = desktop.front_window()
+    app = desktop.app_of(title) if h and BROWSERS.search(desktop.app_of(title)) else desktop.app_of(wins[0][1])
+    mine = [w for w in wins if desktop.app_of(w[1]) == app]
+    if how == "close all":
+        for w, _ in mine:
+            _close(w)
+        return f"[calm] Closed all your {app} tabs."
+    if not CHROMIUM.search(app):
+        return None  # no tab search here: the brain finds another way
+    want = desktop.title_words(name)
+    if all(w in mine[0][1].lower() for w in want):
+        desktop.to_front(mine[0][0])
+        return f"[calm] Here's your {name} tab."
+    desktop.to_front(mine[0][0])
+    desktop.press("ctrl+shift+a")
+    time.sleep(0.6)
+    desktop.type_text(name)
+    time.sleep(0.7)
+    desktop.press("enter")
+    time.sleep(0.6)
+    now = desktop.front_window()[1].lower()
+    if all(w in now for w in want):
+        return f"[calm] Here's your {name} tab."
+    desktop.press("escape")  # nothing matched: close the search box again
+    return f"[calm] I couldn't find a {name} tab."
+
+
 def run(what, arg, app_list=()):
     """Do it. Returns the spoken reply, or None when it doesn't apply after all (then the brain takes over)."""
     if what == "window":
@@ -417,6 +479,8 @@ def run(what, arg, app_list=()):
         return {"ctrl+w": "[calm] Closed the tab.", "ctrl+t": "[calm] Here's a new tab.", "ctrl+shift+t": "[happy] Brought it back.",
                 "ctrl+tab": "[calm] Next tab.", "ctrl+shift+tab": "[calm] Previous tab.", "alt+left": "[calm] Going back.",
                 "alt+right": "[calm] Going forward.", "f5": "[calm] Reloading."}[arg]
+    if what == "tabs":
+        return tabs(*arg)
     if what == "keys":
         keys, reply = arg
         h, _ = desktop.front_window()

@@ -70,7 +70,7 @@ A calm place to type or talk, watch tasks happen in plain words, stop anything w
 - **Speech stays on your PC.** Speech recognition (faster-whisper) and Pluto's voice (Kokoro) run locally. Audio is never saved or uploaded.
 - **Quiet during calls.** When another app uses the microphone, Pluto closes it completely.
 - **Never your passwords.** It won't type passwords, codes, card or ID numbers.
-- **Asks first.** Sending messages, paying, buying, deleting and publishing always need your yes. Commands that change your PC are shown to you first; risky ones are refused.
+- **Asks first.** Paying, buying and publishing always need your yes. Sending, deleting or unsubscribing asks first unless that's exactly what you asked for. Commands that change your PC are shown to you first; risky ones are refused.
 - **History on your PC.** Turn saving off or clear it any time in Pluto Control.
 - **Offline when you want.** Say "go offline" and nothing leaves your laptop. When online, the words of your question go to Google Gemini with your own key.
 
@@ -81,7 +81,7 @@ Optional: an NVIDIA graphics card (faster, more accurate listening) and a free G
 
 ## Things to try
 
-"Open WhatsApp" · "Open the Design team group" · "Set the volume to 40" · "Minimise this window" · "Turn on night light" · "What's on my screen?" · "Check my latest emails" · "Find my resume and open it" · "Turn on Bluetooth" · "Build me a habit tracker" · "What are you doing?" · "Don't close Claude" (while a task runs) · "Stop the task" · "Go offline" · "Bye"
+"Open WhatsApp" · "Open the Design team group" · "Set a timer for 10 minutes" · "Remind me at 6 to call Mom" · "Send hi to Mom on WhatsApp" · "Set the volume to 40" · "Minimise this window" · "Turn on night light" · "What's on my screen?" · "Check my latest emails" · "Find my resume and open it" · "Turn on Bluetooth" · "Build me a habit tracker" · "What are you doing?" · "Don't close Claude" (while a task runs) · "Stop the task" · "Go offline" · "Bye"
 
 ## Website
 
@@ -110,8 +110,19 @@ Run from source with Python 3.12 and the packages in `installer/requirements.txt
 | `overlay.py` | The glowing screen edge and the "Ask Pluto" bar |
 | `sessions.py` | Conversation history (local files) |
 | `micguard.py` | Closes the mic while another app uses it |
+| `timers.py` | Timers, alarms and reminders (kept on your PC, so they ring after a restart) |
+| `fastjobs.py`, `chatsend.py`, `ocr.py` | Fast built-in jobs: Gmail clean-ups and reads, WhatsApp sends checked on screen (Windows OCR) |
+| `report.py` | Report a problem: a short log summary with names, emails and numbers removed; nothing is sent |
 | `pluto-bridge-extension/` | Optional Chrome extension so tasks run in your own Chrome |
 | `installer/` | Setup, uninstall, requirements |
+
+## What's new in 1.2.3
+
+- **Timers, alarms and reminders.** "Set a timer for 10 minutes", "remind me at 6 to call Mom", "wake me up at 7", "how much time is left?", "snooze". Pluto chimes, says it and shows a notification; they still ring after a restart.
+- **Fast built-in jobs, in seconds:** Gmail ("delete all the Zomato mails", "read my latest mails"), WhatsApp ("send hi to Mom on WhatsApp", checked on screen before Enter), Chrome tabs, zoom and page keys.
+- **No second "are you sure?"** for a delete, unsubscribe or send you asked for. Anything you didn't ask for still asks, and payments always ask.
+- **Pick your microphone** in Pluto Control (Mic check), and **Report a problem** in Settings (names, emails and numbers removed; nothing is sent).
+- **Steadier:** conversations end after 30 s of quiet, talk from a film nearby is ignored, no-mic and refused-key cases are handled, settings saves survive a power cut, Edge is used when there's no Chrome, a second monitor gets the right clicks, a failing graphics card doesn't make Pluto deaf, opening an app never types into your chat, and uninstall removes only Pluto's own files.
 
 ## What's new in 1.2.2
 

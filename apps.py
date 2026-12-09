@@ -29,22 +29,42 @@ MISHEARD = {"cloud": "claude", "clod": "claude", "claud": "claude", "cloud app":
 
 
 def refresh():
-    out = subprocess.run(["powershell", "-NoProfile", "-Command",
-                          "[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-StartApps | ConvertTo-Json -Compress"],
-                         capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=NOWIN).stdout
-    apps = [{"name": a["Name"], "id": a["AppID"]} for a in json.loads(out or "[]") if a.get("Name") and a.get("AppID")]
-    os.makedirs(os.path.dirname(CACHE), exist_ok=True)
-    with open(CACHE, "w", encoding="utf-8") as f:
-        json.dump(apps, f, ensure_ascii=False)
+    """Every Start-menu app, read from Windows again. If Windows can't list them (Get-StartApps is missing on some
+    editions, or PowerShell is blocked), the last list is kept: an empty one never replaces it."""
+    try:
+        out = subprocess.run(["powershell", "-NoProfile", "-Command",
+                              "[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-StartApps | ConvertTo-Json -Compress"],
+                             capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=NOWIN,
+                             timeout=60).stdout
+        data = json.loads(out or "[]")
+        data = [data] if isinstance(data, dict) else data  # one app comes back on its own, not in a list
+        apps = [{"name": a["Name"], "id": a["AppID"]} for a in data
+                if isinstance(a, dict) and a.get("Name") and a.get("AppID")]
+    except (OSError, ValueError, TypeError, subprocess.TimeoutExpired):
+        apps = []
+    if not apps:
+        return _cached() or []
+    try:
+        os.makedirs(os.path.dirname(CACHE), exist_ok=True)
+        with open(CACHE + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(apps, f, ensure_ascii=False)
+        os.replace(CACHE + ".tmp", CACHE)
+    except OSError:
+        pass
     return apps
 
 
-def load():
+def _cached():
     try:
         with open(CACHE, encoding="utf-8") as f:
-            return json.load(f)
+            apps = json.load(f)
+        return apps if isinstance(apps, list) else None
     except (OSError, ValueError):
-        return refresh()
+        return None
+
+
+def load():
+    return _cached() or refresh()
 
 
 def _n(s):

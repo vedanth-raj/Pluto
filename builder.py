@@ -16,6 +16,7 @@ import urllib.error
 import urllib.request
 
 import agent as A
+import cdp
 import desktop
 
 ROOT = os.path.join(os.path.expanduser("~"), "Documents", "Pluto Projects")
@@ -88,7 +89,8 @@ BUILD_DECLS = [
 
 # Never, even inside a project: security, the system, the user's secrets, hidden or downloaded code
 BUILD_BLOCK = re.compile(
-    r"-e(nc|ncodedcommand)?\s|frombase64|invoke-expression|\biex\b|downloadstring|downloadfile|certutil|bitsadmin|"
+    r"""(^|[\s'"])-e(c|n(c(o(d(e(d(c(o(m(m(a(n(d)?)?)?)?)?)?)?)?)?)?)?)?)?[\s:'"]|"""  # -EncodedCommand, any short form
+    r"frombase64|invoke-expression|\biex\b|downloadstring|downloadfile|certutil|bitsadmin|"
     r"mppreference|defender|firewall|bcdedit|vssadmin|wbadmin|diskpart|cipher\s+/w|format-volume|\bformat\s+[a-z]:|"
     r"clear-disk|localmachine|\breg(\.exe)?\s+(add|delete|import)|\bnet(\.exe)?\s+(user|localgroup)|takeown|icacls|"
     r"cmdkey|get-credential|lsass|mimikatz|schtasks|register-scheduledtask|new-service|login data|cookies|local state|"
@@ -173,7 +175,7 @@ class Builder(A.Agent):
         name = slug(m.group(1) if m else " ".join(task.split()[:5]))
         os.makedirs(ROOT, exist_ok=True)
         path, n = os.path.join(ROOT, name), 2
-        while os.path.exists(path) and os.listdir(path):  # an empty folder of the same name is simply reused
+        while os.path.exists(path) and (not os.path.isdir(path) or os.listdir(path)):  # an empty folder is reused
             path, n = os.path.join(ROOT, f"{name}-{n}"), n + 1
         os.makedirs(path, exist_ok=True)
         self.project = path
@@ -201,7 +203,11 @@ class Builder(A.Agent):
             for f in sorted(files):
                 count += 1
                 if count <= 120:
-                    lines.append(f"{'' if rel == '.' else rel + os.sep}{f}  ({os.path.getsize(os.path.join(base, f))} bytes)")
+                    try:  # a running server can add or remove a file while the folder is read
+                        size = f"{os.path.getsize(os.path.join(base, f))} bytes"
+                    except OSError:
+                        size = "changing"
+                    lines.append(f"{'' if rel == '.' else rel + os.sep}{f}  ({size})")
         running = "; ".join(f"{s['command']} -> {s['url']}" for s in self.servers if s["proc"].poll() is None) or "none"
         text = (f"PROJECT FOLDER: {self.project}\nFILES ({count}):\n" + ("\n".join(lines) or "(empty)")
                 + f"\nRUNNING SERVERS: {running}")
@@ -300,9 +306,9 @@ class Builder(A.Agent):
             return {"error": "that command can't be used as a server here"}
         os.makedirs(os.path.join(self.project, ".pluto"), exist_ok=True)
         log_path = os.path.join(self.project, ".pluto", "server.log")
-        logf = open(log_path, "w", encoding="utf-8")
-        proc = subprocess.Popen(["powershell", "-NoProfile", "-NonInteractive", "-Command", cmd], cwd=self.project,
-                                stdout=logf, stderr=subprocess.STDOUT, creationflags=NOWIN)
+        with open(log_path, "w", encoding="utf-8") as logf:  # the server keeps its own copy of the file handle
+            proc = subprocess.Popen(["powershell", "-NoProfile", "-NonInteractive", "-Command", cmd], cwd=self.project,
+                                    stdout=logf, stderr=subprocess.STDOUT, creationflags=NOWIN)
         self.servers.append({"proc": proc, "command": cmd, "url": url})
         for _ in range(45):
             if proc.poll() is not None:
@@ -312,7 +318,6 @@ class Builder(A.Agent):
                 return {"ok": True, "status": r["status"], "page": r.get("text", "")[:600]}
             if self.cancel.wait(1):
                 break
-        logf.flush()
         with open(log_path, encoding="utf-8", errors="replace") as f:
             log_text = f.read()[-3000:]
         return {"error": "the server didn't answer at that url", "exited": proc.poll() is not None, "server_output": log_text}
@@ -326,9 +331,7 @@ class Builder(A.Agent):
     def _look(self, target):
         """Screenshot the page in a hidden Chrome (its own temporary profile), so the model can check the design."""
         url = target if re.match(r"^https?://", target) else "file:///" + self._path(target).replace("\\", "/")
-        chrome = next((p for p in (r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-                                   os.path.join(os.environ.get("LOCALAPPDATA", ""), r"Google\Chrome\Application\chrome.exe"),
-                                   r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe") if os.path.exists(p)), None)
+        chrome = cdp.find_chrome()  # Chrome (for everyone or just this user), else Edge
         if not chrome:
             return {"error": "no Chrome or Edge to take the screenshot"}
         tmp = tempfile.mkdtemp(prefix="pluto-look-")

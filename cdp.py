@@ -23,7 +23,20 @@ except ImportError:  # e.g. Pluto's voice environment: borrow websocket-client (
             sys.path.append(p)
     import websocket
 
-CHROME = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
+def find_chrome(exists=os.path.exists, local=None):
+    """Chrome (for everyone, or just this user), else Edge (every Windows PC has it; it speaks the same protocol)."""
+    local = os.environ.get("LOCALAPPDATA", "") if local is None else local
+    for exe in (r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+                os.path.join(local, r"Google\Chrome\Application\chrome.exe") if local else "",
+                r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+                r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+                r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"):
+        if exe and exists(exe):
+            return exe
+    return None
+
+
+CHROME = find_chrome() or r"C:\Program Files\Google\Chrome\Application\chrome.exe"
 
 
 def _port_open(port):
@@ -39,9 +52,12 @@ def _json(port, path, method="GET"):
 
 
 class Browser:
-    def __init__(self, profile_dir, port=9333, headless=False, chrome=CHROME):
+    def __init__(self, profile_dir, port=9333, headless=False, chrome=None):
         self.port, self.proc = port, None
         if not _port_open(port):
+            chrome = chrome or find_chrome()
+            if not chrome or not os.path.exists(chrome):
+                raise RuntimeError("Neither Chrome nor Edge is installed, so there's no browser to use")
             os.makedirs(profile_dir, exist_ok=True)
             args = [chrome, f"--remote-debugging-port={port}", f"--user-data-dir={profile_dir}",
                     "--no-first-run", "--no-default-browser-check"]

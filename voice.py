@@ -48,14 +48,37 @@ def _find_ffmpeg():
 FFMPEG = shutil.which("ffmpeg") or _find_ffmpeg()
 
 
-def mic_device():
+def list_mics():
+    """Every microphone Windows offers, by name (the list in the mic check)."""
+    # ffmpeg writes device names in UTF-8. Read with Windows' own code page, "Microphone Array (Intel® Smart Sound
+    # Technology)" (most Intel laptops) came back as "Intel® Smart", a name ffmpeg then couldn't open.
     out = subprocess.run([FFMPEG, "-hide_banner", "-list_devices", "true", "-f", "dshow", "-i", "dummy"],
-                         capture_output=True, text=True, creationflags=NOWIN).stderr
-    names = re.findall(r'"([^"]+)" \(audio\)', out)
-    real = [n for n in names if not re.search(r"iriun|virtual|stereo mix|obs|cable", n, re.I)]
+                         capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=NOWIN).stderr
+    return list(dict.fromkeys(re.findall(r'"([^"]+)" \(audio\)', out or "")))
+
+
+def mic_device(prefer=None):
+    """The mic you picked in the mic check while it's plugged in, else the best one (see pick_mic)."""
+    names = list_mics()
+    if prefer and prefer in names:
+        return prefer
+    return pick_mic(names)
+
+
+BLUETOOTH_MIC = re.compile(r"headset|hands-?free|airpods|buds|airwave|bluetooth|\bbt\b", re.I)
+
+
+def pick_mic(names):
+    """The laptop's own mic first. A Bluetooth earbud mic is used only if there's no other: while it's open, Windows keeps
+    the earbuds in call mode (phone-quality sound for everything) and Whisper hears a narrowband voice (8 Dec: Pluto
+    picked 'Headset (Noise Airwave Max 5)' just because it came first in the list)."""
+    # Not real mics: phone-camera apps, mixers and the silent stand-ins that Teams, Steam and VoiceMeeter install
+    real = [n for n in names if not re.search(r"iriun|virtual|stereo mix|\bobs\b|cable|teams audio|steam streaming|"
+                                              r"voicemeeter|vb-audio", n, re.I)]
     if not (real or names):
         raise RuntimeError("No microphone found")
-    return (real or names)[0]
+    real = real or names
+    return next((n for n in real if not BLUETOOTH_MIC.search(n)), real[0])
 
 
 class Recorder:
@@ -146,14 +169,21 @@ class Segmenter:
         self.hist = collections.deque(maxlen=60)  # last 6 s of loudness between utterances
         self.pre = collections.deque(maxlen=3)
         self.noise = self.level = 0.0
+        self.last_key, self.last_spoke = None, 0.0
         self.reset()
 
     def reset(self):
         self.buf, self.spoke, self.quiet = [], 0.0, 0.0
+        self.gen = getattr(self, "gen", 0) + 1  # a new utterance (or a fresh start): early guesses of the old one don't fit
 
     @property
     def active(self):
         return bool(self.buf)
+
+    @property
+    def key(self):
+        """Which utterance, and how much of it has been said: an early guess fits the end only if nothing was said since."""
+        return self.gen, round(self.spoke, 1)
 
     def feed(self, x):
         rms = float(np.sqrt(np.mean(x * x)) + 1e-9)
@@ -183,6 +213,7 @@ class Segmenter:
 
     def _end(self):
         audio, spoke = np.concatenate(self.buf), self.spoke
+        self.last_key, self.last_spoke = self.key, spoke
         self.reset()
         return audio if spoke >= self.min_s else None
 
@@ -195,7 +226,7 @@ class Segmenter:
 
 CUDA_DIR = os.path.join(LOCAL, "Programs", "Ollama", "lib", "ollama", "cuda_v12")  # Ollama ships the CUDA libraries
 APP_WORDS = ("Claude, ChatGPT, Gemini, WhatsApp, Telegram, Chrome, Gmail, Instagram, YouTube, YouTube Studio, LinkedIn, "
-             "Canva, VS Code, Notepad, File Explorer, Settings, Amazon, Naukri, tabs")
+             "Canva, VS Code, Notepad, File Explorer, Settings, Amazon, Naukri, tabs, mails, emails, inbox, unread mails")
 
 
 def gpu_ok():
@@ -219,6 +250,8 @@ class Ears:
     def __init__(self, model="small.en", threads=4, prompt="Open WhatsApp. Open Telegram. Search Google for.", gpu=False):
         from faster_whisper import WhisperModel
         self.prompt, self.beam, self.device, self.model = prompt, 5, "cpu", None
+        self.lock, self.make, self.cpu_model, self.threads = threading.Lock(), WhisperModel, model, threads
+        self.on_switch = None  # told why, if the graphics card fails and hearing moves to the CPU
         if gpu and gpu_ok():
             try:
                 m = WhisperModel("large-v3-turbo", device="cuda", compute_type="int8_float16")
@@ -238,15 +271,33 @@ class Ears:
         if 0 < peak < 0.3:
             audio = audio * (0.5 / peak)  # this laptop's mic is quiet: bring the voice up
         prompt = (self.prompt + (" " + context[-200:] if context else "")).strip()
-        segs, _ = self.model.transcribe(audio, language="en", beam_size=self.beam, vad_filter=True, initial_prompt=prompt,
-                                        condition_on_previous_text=False)
-        segs = list(segs)
+        with self.lock:  # one at a time: an early guess (made while you pause) and a final hearing never overlap
+            try:
+                segs = self._transcribe(audio, prompt)
+            except Exception as e:
+                if self.device != "cuda":
+                    raise
+                # The graphics card failed (out of memory while a game runs, its driver reset after sleep...): every
+                # command would fail from now on. Carry on with the CPU model instead, and hear this one again.
+                self.model = self.make(self.cpu_model, device="cpu", compute_type="int8", cpu_threads=self.threads)
+                self.device = "cpu"
+                if self.on_switch:
+                    try:
+                        self.on_switch(repr(e)[:200])
+                    except Exception:
+                        pass
+                segs = self._transcribe(audio, prompt)
         text = " ".join(s.text for s in segs).strip()
         if not segs:
             return "", False
         lp = float(np.mean([s.avg_logprob for s in segs]))
         sure = lp > -1.0 and all(s.compression_ratio < 2.4 for s in segs) and not (max(s.no_speech_prob for s in segs) > 0.7 and lp < -0.6)
         return text, sure
+
+    def _transcribe(self, audio, prompt):
+        segs, _ = self.model.transcribe(audio, language="en", beam_size=self.beam, vad_filter=True,
+                                        initial_prompt=prompt, condition_on_previous_text=False)
+        return list(segs)
 
     def text(self, audio, context=""):
         return self.hear(audio, context)[0]
@@ -278,6 +329,19 @@ TAG = re.compile(r"\[\s*([A-Za-z]{2,15})\s*\]\s*")
 def clean(text):
     """Text without mood tags (for the screen, the panel and the log)."""
     return re.sub(r"\s{2,}", " ", TAG.sub(" ", text or "")).strip()
+
+
+# Kokoro's phonemizer spells out words that have no vowels: 'Mm-hm?' came out as 'M. M. H. M.', 'Shh' as 'S. H. H.'.
+SPELLED = [(re.compile(r"\b(?:m+-?h+m+|uh-?hm+)\b", re.I), "uh-huh"),
+           (re.compile(r"(?<!\d)(?<!\d )\b(?:h?m{2,}|hm)\b", re.I), "hmm"),  # not '5 mm'
+           (re.compile(r"\bsh{2,}\b", re.I), "shush")]
+
+
+def speakable(text):
+    """'Mm-hm?' -> 'Uh-huh?', 'Mmm' -> 'Hmm': words the voice says as words, not letters."""
+    for pat, word in SPELLED:
+        text = pat.sub(lambda m: word.capitalize() if m.group(0)[0].isupper() else word, text)
+    return text
 
 
 def guess_mood(text):
@@ -369,6 +433,7 @@ class Mouth:
         self.voice, self.speed, self.tts, self.sd = voice, speed, None, None
         self.lock, self.stop_ev = threading.Lock(), threading.Event()
         self.styles, self.text = {}, ""
+        self.made = {}  # short lines already turned into sound ('Yes?', 'One sec.'): they play at once next time
         self.ref = collections.deque(maxlen=4000)  # (time it reaches the speaker, loudness) every 20 ms
         self.gain = self.target = 1.0
         self.playing, self.started, self.heard_until = False, 0.0, 0.0
@@ -395,10 +460,31 @@ class Mouth:
         return self.styles[mood]
 
     def render(self, text, mood="warm"):
-        """One sentence -> float32 audio at 24 kHz in that mood, evened out in loudness, with a short pause after."""
+        """One sentence -> float32 audio at 24 kHz in that mood, evened out in loudness, with a short pause after.
+        Short lines are kept (read-only), so 'Yes?' after 'Hey Pluto' needs no time to make."""
+        key = (text, mood)
+        if key in self.made:
+            return self.made[key]
+        out = self._render(text, mood)
+        if len(text) <= 60:
+            if len(self.made) > 300:
+                self.made.clear()
+            self.made[key] = out
+        return out
+
+    def warm_up(self, lines):
+        """Make Pluto's fixed short lines ahead of time (in the background, at start-up)."""
+        for text in lines:
+            for mood, s in [(m, s) for m, chunk in feelings(text) for s in sentences(chunk)]:
+                try:
+                    self.render(s, mood)
+                except Exception:
+                    pass
+
+    def _render(self, text, mood):
         _, speed, pitch = EMOTIONS.get(mood, EMOTIONS["warm"])
         # Higher or lower voice at the same pace: make it a little slower/faster, then play it back faster/slower.
-        x, sr = self.tts.create(text[:500], voice=self.style(mood), speed=speed * self.speed / pitch, lang="en-us")
+        x, sr = self.tts.create(speakable(text)[:500], voice=self.style(mood), speed=speed * self.speed / pitch, lang="en-us")
         x = np.asarray(x, np.float32)
         step = pitch * sr / self.RATE
         if len(x) > 1 and abs(step - 1) > 0.003:
@@ -509,10 +595,12 @@ class Mouth:
                     return not self.stop_ev.is_set()
                 except Exception:
                     pass
-            safe = text.replace("'", "''")[:600]
-            subprocess.run(["powershell", "-NoProfile", "-Command",
-                            f"Add-Type -AssemblyName System.Speech; (New-Object System.Speech.Synthesis.SpeechSynthesizer).Speak('{safe}')"],
-                           creationflags=NOWIN)
+            # The words go in an environment variable, never into the command itself: PowerShell also ends a '...'
+            # string at a curly quote (’), so a message read aloud could otherwise break the command or run code.
+            subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command",
+                            "Add-Type -AssemblyName System.Speech; "
+                            "(New-Object System.Speech.Synthesis.SpeechSynthesizer).Speak($env:PLUTO_SAY)"],
+                           env=dict(os.environ, PLUTO_SAY=text[:600]), creationflags=NOWIN)
             return True
         finally:
             self.heard_until = time.time()
@@ -656,18 +744,30 @@ class BargeIn:
 
 
 def beep(kind):
-    tones = {"listen": [(880, 70)], "done": [(660, 60)], "busy": [(330, 120)], "error": [(250, 150), (250, 150)]}
+    tones = {"listen": [(880, 70)], "done": [(660, 60)], "busy": [(330, 120)], "error": [(250, 150), (250, 150)],
+             "bye": [(660, 50), (440, 70)],  # a quiet conversation ended: back to "Hey Pluto"
+             "timer": [(988, 140), (784, 140), (988, 140)]}  # a timer, alarm or reminder is due
     for f, d in tones.get(kind, []):
-        winsound.Beep(f, d)
+        try:
+            winsound.Beep(f, d)
+        except RuntimeError:  # no beep device (Remote Desktop, some PCs): Windows' own sound once, or none
+            try:
+                winsound.MessageBeep(winsound.MB_ICONASTERISK if kind == "timer" else winsound.MB_OK)
+            except RuntimeError:
+                pass
+            return  # a beep is only a cue: what comes after it (a timer said, listening) must still happen
 
 
 def toast(title, msg):
     """Silent Windows notification (used during calls, so nothing is heard by the other person)."""
-    t, m = (s.replace("'", "''").replace("<", "").replace(">", "")[:200] for s in (title, msg))
+    # Title and text travel in environment variables, not inside the command: a curly quote (’) in a message or a
+    # reminder typed on a phone also ends a PowerShell '...' string, which broke the toast (or could run code).
     ps = ("[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null;"
           "$x = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02);"
-          f"$x.GetElementsByTagName('text').Item(0).InnerText = '{t}';"
-          f"$x.GetElementsByTagName('text').Item(1).InnerText = '{m}';"
+          "$x.GetElementsByTagName('text').Item(0).InnerText = $env:PLUTO_TOAST_TITLE;"
+          "$x.GetElementsByTagName('text').Item(1).InnerText = $env:PLUTO_TOAST_TEXT;"
           "$n = [Windows.UI.Notifications.ToastNotification]::new($x); $n.Tag='pluto'; "
           "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe').Show($n)")
-    subprocess.Popen(["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps], creationflags=NOWIN)
+    env = dict(os.environ, PLUTO_TOAST_TITLE=(title or "")[:200], PLUTO_TOAST_TEXT=(msg or "")[:200])
+    subprocess.Popen(["powershell", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps], env=env,
+                     creationflags=NOWIN)

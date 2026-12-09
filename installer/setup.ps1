@@ -348,9 +348,9 @@ try {
             for ($i = 0; $i -lt 30 -and -not (Test-OllamaUp); $i++) { Start-Sleep -Seconds 1 }
         }
         $had = $false
-        $old = $ErrorActionPreference; $ErrorActionPreference = "Continue"
+        $eap = $ErrorActionPreference; $ErrorActionPreference = "Continue"
         try { $had = ((& $ollama list 2>$null) | Out-String) -match [regex]::Escape($best.Model) } catch { $had = $false }
-        $ErrorActionPreference = $old
+        $ErrorActionPreference = $eap
         Invoke-Tool $ollama @("pull", $best.Model) "Downloading $($best.Model)"
         if (-not $had) { $pulledModel = $best.Model }
     }
@@ -396,7 +396,11 @@ try {
         New-Shortcut $startLink $vpyw "`"$App\assistant.py`" --supervise --delay 20" $icon "Start Pluto with Windows"
         $shortcuts += $startLink
         Write-Info "Pluto will start with Windows."
-    } elseif (Test-Path $startLink) { Remove-Item $startLink -Force }
+    } elseif (Test-Path $startLink) {
+        # Only this install's own link: another Pluto folder on this PC keeps starting with Windows
+        $l = (New-Object -ComObject WScript.Shell).CreateShortcut($startLink)
+        if (("$($l.TargetPath) $($l.Arguments)").ToLower().Contains($InstallDir.ToLower())) { Remove-Item $startLink -Force }
+    }
 
     $version = if (Test-Path (Join-Path $App "VERSION")) { (Get-Content (Join-Path $App "VERSION") -Raw).Trim() } else { "dev" }
     $info = [ordered]@{ version = $version; installed = (Get-Date -Format s); model = $pulledModel; installed_tools = $installed; shortcuts = $shortcuts }

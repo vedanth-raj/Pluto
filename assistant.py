@@ -45,6 +45,7 @@ import micguard  # noqa: E402
 import overlay  # noqa: E402
 import quick  # noqa: E402
 import sessions  # noqa: E402
+import timers  # noqa: E402
 import voice  # noqa: E402  (models load later, in Pluto._load)
 
 NAME = "Pluto"
@@ -60,9 +61,12 @@ FILLER = re.compile(rf"^(hey|hi|okay|ok)?\b\s*({PLUTO}|assistant|computer)?[\s,]
 QUIT = re.compile(rf"^(?:please )?(?:terminate|quit|exit|shut ?down|turn off|close)(?: the)? (?:assistant|{PLUTO}|yourself)$|^{PLUTO} (?:terminate|shut ?down)$")
 
 
+LOG_LOCK = threading.Lock()  # log() and trim_log(): a line written during a clean-up isn't lost
+
+
 def log(*parts):
     os.makedirs(os.path.dirname(LOG), exist_ok=True)
-    with open(LOG, "a", encoding="utf-8") as f:
+    with LOG_LOCK, open(LOG, "a", encoding="utf-8") as f:
         f.write(datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S ") + " | ".join(str(p) for p in parts) + "\n")
 
 
@@ -98,20 +102,60 @@ def wake_split(text):
     return None
 
 
-DISMISS = re.compile(r"^(?:no |nah |ok |okay |thanks |thank you )*(?:bye|bye bye|goodbye|good bye|bye pluto|goodbye pluto|that's all|"
+DISMISS = re.compile(r"^(?:no |nah |ok |okay |thanks |thank you |bye )*(?:bye|bye bye|goodbye|good bye|bye pluto|goodbye pluto|that's all|"
                      r"that is all|that's it|go away|dismiss|leave|you can go|stop listening|go to sleep|sleep|nothing else|"
                      r"thanks pluto|thank you pluto|see you|later)(?: pluto)?(?: thanks| thank you)?$")
 SORRY = ["[curious] Sorry, I didn't quite catch that. Could you say it again?", "[warm] Sorry, say that once more?",
          "[curious] Hmm, I missed that. One more time?"]
 DANGLING = re.compile(r"(,|\.\.\.|\b(and|or|but|so|then|the|a|an|to|with|for|of|in|on|at|into|from|about|my|your|his|her|"
                       r"their|called|named|open|close|go|search|find|tell|show|play|check|send|call|message|write|type|"
-                      r"create|make|also)\W*)$", re.I)
+                      r"create|make|and also)\W*)$", re.I)  # "open Claude also." is finished; "... and also" isn't
 
 
 def unfinished(text):
     """Did you stop mid-sentence? ('Open...', '...and go to'). A question mark means you finished."""
     t = text.strip()
     return bool(t) and not t.endswith("?") and bool(DANGLING.search(t)) and len(t.split()) <= 25
+
+
+# Listening: how long a pause ends what you said. A command gets longer (a breath mid-sentence doesn't cut it in two);
+# after EARLY_GUESS seconds of quiet Whisper already starts on it, so the longer pause doesn't make Pluto slower.
+COMMAND_PAUSE, WAKE_PAUSE, EARLY_GUESS = 1.1, 0.8, 0.5
+FOLLOW_ON = re.compile(r"^\W*(?:and also|and then|and|also|then|an(?=\s+(?:open|close|send|delete|type|search|play|turn|go|"
+                       r"minimi[sz]e|maximi[sz]e|start|check|make|create|reply|mute)\b))\b[\s,]*(.+?)(?:[\s,]+(?:also|too|as well))?[\s.!]*$", re.I)
+
+
+SPLIT_AND = re.compile(r"\s*,?\s*\b(?:and then|and also|and|then|also)\b\s*", re.I)
+IN_A_ROW = {"volume", "media", "brightness", "theme", "battery"}  # instant commands that are safe one after another
+
+
+def instant_parts(text, app_list):
+    """'Minimize the Spotify window and open Claude also' -> ['minimize the spotify window', 'open claude'] when every
+    part is an instant command (done at once, no AI, nothing typed or sent); otherwise None. Nothing is done here."""
+    t = re.sub(r"[^\w\s'.-]", " ", (text or "").lower()).strip().rstrip(".")
+    t = re.sub(r"[\s,]+(?:also|too|as well)$", "", t).strip()
+    parts = [p.strip(" .") for p in SPLIT_AND.split(t) if p.strip(" .")]
+    if not 2 <= len(parts) <= 3:
+        return None
+    for p in parts:
+        q = quick.parse(p)
+        # Only ones that don't depend on which window is in front: typing or keys right after "open X" could land in
+        # the wrong window, so those go to the agent, which checks the screen first.
+        if q and (q[0] in IN_A_ROW or (q[0] == "window" and q[1][1] and q[1][1] not in ("this", "it", "current"))):
+            continue
+        m = re.fullmatch(r"(?:open|launch|start)(?: up)?(?: the| my)? (.+?)(?: app| application)?", p)
+        if m and (apps.find(m.group(1), app_list) or apps._n(m.group(1)) in apps.SPECIAL):
+            continue
+        return None
+    return parts
+
+
+def follow_on(text, since):
+    """'And open Claude also.' said within a few seconds of a command is its second half: -> 'open Claude'."""
+    m = FOLLOW_ON.match(text or "")
+    if not m or since > 10 or not re.search(r"[A-Za-z]{2}", m.group(1)):
+        return text
+    return m.group(1).strip()
 
 
 STOP_ONLY = re.compile(r"(?:(?:ok|okay|no|hey|please|pluto)\W+)*(?:stop|wait|hold on|hang on|pause|shut up|be quiet|quiet|enough|"
@@ -143,7 +187,7 @@ def own_echo(text, said, ago):
     return same / len(words) >= 0.85
 LOOK = re.compile(r"\[\[\s*LOOK\s*:?\s*(.*?)\s*\]\]", re.I | re.S)
 LOOKING = ["[curious] Let me take a look.", "[warm] One sec, looking.", "[curious] Ooh, let me see."]
-WEB_WORDS = re.compile(r"\b(chatgpt|veo|flow|website|webpage|web page|browser|google|youtube|linkedin|gmail|naukri|indeed|amazon|"
+WEB_WORDS = re.compile(r"\b(chatgpt|veo|flow|website|webpage|web page|browser|google|youtube|linkedin|gmail|e?mails?|inbox|naukri|indeed|amazon|"
                        r"flipkart|instagram|twitter|github|online|internet|http|www|\.com|\.in|search for|look up|companies)\b")
 DESK_WORDS = re.compile(r"\b(turn (on|off)|switch (on|off)|enable|disable|increase|decrease|raise|lower|change|set|mute|unmute|"
                         r"close|minimi[sz]e|maximi[sz]e|click|double click|right click|type|write|save|rename|move|copy|paste|"
@@ -151,17 +195,50 @@ DESK_WORDS = re.compile(r"\b(turn (on|off)|switch (on|off)|enable|disable|increa
                         r"send (a )?message|reply|message)\b")
 
 
+# A request reads as an instruction: after polite words ("please", "can you", "I want you to"...) it starts with a verb.
+# 8 Dec night: a film playing nearby ("Serpent's on the move of the canister, Sam") became a Discord task because
+# "move" was somewhere in the sentence. Talk like that now goes to the brain as conversation; the brain can still hand
+# over a task when it judges one is wanted.
+COMMAND_FILLER = (r"(?:please|pluto|hey|ok(?:ay)?|now|just|so|and|also|then|quickly|kindly|can you|could you|would you|"
+                  r"will you|can u|i want you to|i need you to|i'd like you to|go ahead and|help me|let'?s|try to|you can|"
+                  r"you should|first|next)")
+COMMAND_VERBS = (r"(?:open|close|send|delete|remove|move|copy|paste|rename|type|write|play|pause|resume|turn|switch|set|change|"
+                 r"increase|decrease|raise|lower|mute|unmute|dim|brighten|search|google|look up|find|show|take|make|create|"
+                 r"build|download|upload|reply|message|text|tell|check|read|scroll|click|double click|right click|select|"
+                 r"save|minimi[sz]e|maximi[sz]e|go|launch|start|run|install|uninstall|empty|clear|lock|shut|restart|put|add|"
+                 r"book|order|buy|apply|fill|log|sign|record|share|call|e-?mail|mail|forward|archive|mark|unsubscribe|"
+                 r"schedule|remind|connect|disconnect|enable|disable|rotate|resize|bring|hide|restore|quit|exit|"
+                 r"summari[sz]e|translate|compose|draft|edit|update|organi[sz]e|sort|zip|unzip|extract|print|convert|"
+                 r"whatsapp|post|submit|watch|listen|get|fetch|count|list|reopen|refresh|reload|stop|keep|continue|"
+                 r"carry on|try|use|repeat|redo|undo)")
+COMMAND = re.compile(rf"^(?:{COMMAND_FILLER}\b[\s,]*)*{COMMAND_VERBS}\b", re.I)
+
+
+def commandish(t):
+    return bool(COMMAND.match(re.sub(r"^[\W_]+", "", t.strip())))
+
+
 def task_kind(t):
     """'web' (browser agent), 'desk' (whole-laptop agent) or None (quick command or question)."""
     import agent as ag
+    import fastjobs
+    if fastjobs.read_job(t) or fastjobs.mail_job(t):
+        return "web"  # "read my latest mails", "mark all Swiggy mails as read": Gmail in seconds (fastjobs), no brain first
+    import chatsend
+    if chatsend.send_job(t):
+        return "desk"  # "send hi to Mom on WhatsApp": sent in the WhatsApp app in seconds (chatsend.send)
     multi = bool(re.search(r"\b(and then|then|and also|after that)\b|\band\b.*\b(then|and)\b", t)) or \
         bool(re.search(r"\b(open|go to|launch)\b.+\band\b", t))
     if re.match(r"^(what|who|why|how|when|where|which|is|are|was|were|do|does|can you tell|tell me about|explain|define)\b", t) and not multi:
         return None  # a question, not a job
-    if re.match(r"^(open|launch|start|run|search|google|look up|play|close|quit|exit)\b", t) and not multi and " and " not in t:
-        return None  # instant handlers cover these (open an app, a Google/YouTube search)
+    if re.match(r"^(open|launch|start|run|search|google|look up|play|close|quit|exit|go to)\b", t) and not multi and " and " not in t:
+        return None  # instant handlers cover these (open an app or a website like "go to my Gmail", a Google/YouTube search)
+    if not commandish(t):
+        return None  # not worded as an instruction (talk, a film nearby): the brain decides whether anything needs doing
     if WEB_WORDS.search(t) and (ag.is_task(t) or multi):
         return "web"
+    if re.search(r"\b(gmail|e-?mails?|mails?|inbox)\b", t) and DESK_WORDS.search(t):
+        return "web"  # "delete all the emails from Zomato": your mail is in Chrome (Gmail), the browser agent's job
     if DESK_WORDS.search(t) or ag.is_task(t) or multi:
         return "desk"
     return None
@@ -189,6 +266,44 @@ def is_noise(text):
     return re.sub(r"\s+", " ", t) in NOISE or len(t) < 2
 
 
+def not_english(text):
+    """Pluto's ears are set to English, yet Hindi or Telugu speech still comes out in its own script. Mostly that's
+    someone else talking nearby (8 Dec: 'Okay. Message. अबने मुझे QR बेचती है कि already?' started a desktop task)."""
+    words = [w for w in text.split() if any(c.isalpha() for c in w)]
+    other = [w for w in words if re.search(r"[^\x00-ɏ -⁯₠-⃏]", w)]  # not Latin letters, dashes or ₹
+    return bool(words) and len(other) / len(words) >= 0.5
+
+
+QUESTION_START = re.compile(r"^(what|what's|who|who's|why|how|when|where|which|whose|is|are|was|were|do|does|did|can|could|"
+                            r"would|will|should|tell me|explain)\b")
+STOP_WORDS = re.compile(r"\b(stop|cancel|wait|pause|quiet|enough|abort)\b")
+BACKGROUND_END = 3  # this many lines of background talk in a row end a conversation (say "Hey Pluto" to talk again)
+BYE_PARTS = {"bye", "bye bye", "bye-bye", "goodbye", "ok bye", "okay bye", "bye pluto"}
+
+
+def background_talk(text, answer=False):
+    """Speech that most likely wasn't said to Pluto: a film, TV or song nearby. The speech recogniser writes that kind of
+    sound as the same bit over and over ('I'm right here. I'm right here. I'm right here.', 'Good. Good. Good. Good.').
+    8 Dec night: a film nearby kept a conversation going for over half an hour, with Pluto chatting back to it.
+    answer=True: it would be the answer to Pluto's question, so only a long repeated run counts ('Yes, yes, yes' is fine)."""
+    low = text.lower().strip()
+    if re.search(rf"\b{PLUTO}\b", low) or STOP_WORDS.search(low):
+        return False  # said to Pluto by name, or telling it to stop: always for Pluto
+    words = re.findall(r"[a-z0-9']+", low)
+    if answer and len(words) < 8:
+        return False
+    parts = [p for p in (" ".join(re.findall(r"[a-z0-9']+", s)) for s in re.split(r"[.!?,;:]+", low)) if p]
+    if not parts:
+        return False
+    top, n = collections.Counter(parts).most_common(1)[0]
+    if n < 2 or commandish(top) or set(parts) <= BYE_PARTS:
+        return False  # said once, a request said again ('Keep doing it. Keep doing it.'), or 'Bye. Bye. Bye.' (ends it)
+    if n >= 3:
+        return len(words) >= 5  # the same bit three times or more
+    # a whole line twice ('It's a great book. It's a great book.'), unless it's a question said twice
+    return len(top.split()) >= 2 and not QUESTION_START.match(top)
+
+
 def near_miss(text):
     """A short utterance that sounds a bit like 'Hey Pluto' (logged to help tune Pluto to your voice)."""
     words = re.findall(r"[a-z']+", text.lower())
@@ -210,7 +325,7 @@ KEY_FILE = os.path.join(HERE, "gemini_key.txt")  # private, git-ignored; paste a
 # Tried in order. Measured on this key, 2 Dec 2026: 3.5-flash-lite 0.6 s, flash-lite-latest 1.0 s,
 # 3.1-flash-lite-preview 1.3 s, 3-flash-preview 1.8 s. The bigger Flash models were overloaded (503/timeouts)
 # and the 2.5 models are closed to new users.
-GEMINI_MODELS = ["gemini-3.5-flash-lite", "gemini-flash-lite-latest", "gemini-3.1-flash-lite-preview", "gemini-3-flash-preview"]
+GEMINI_MODELS = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite-preview", "gemini-flash-lite-latest", "gemini-3-flash-preview"]
 _online = {"t": 0.0, "ok": False}
 RECENT = re.compile(r"\b(news|headlines?|scores?|won|winner|results?|price|prices|cost|rate|weather|temperature|forecast|stock|"
                     r"released?|launched?|election|match|latest|current (ceo|president|prime minister|champion|price|status))\b", re.I)
@@ -237,18 +352,103 @@ def theme_is_light():
         return True
 
 
+_SETTINGS_LOCK, _LAST_SETTINGS = threading.Lock(), {}
+
+
 def settings():
+    """Your settings. If the file can't be read (damaged, or being swapped in by a save at that instant), the last good
+    ones are used, so Pluto doesn't forget your name or switch brains for a moment."""
     try:
         with open(SETTINGS, encoding="utf-8") as f:
-            return json.load(f)
+            s = json.load(f)
+        if isinstance(s, dict):
+            _LAST_SETTINGS.clear()
+            _LAST_SETTINGS.update(s)
+            return s
     except (OSError, ValueError):
-        return {"mode": "auto"}  # auto = Gemini when online, Qwen when offline
+        pass
+    return dict(_LAST_SETTINGS) or {"mode": "auto"}  # auto = Gemini when online, Qwen when offline
+
+
+CONVO_QUIET = 30  # seconds nobody speaks before a conversation ends by itself (Settings; 0 = only "Bye Pluto" ends it)
+QUIET_CHOICES = (0, 15, 30, 60, 120)
+
+
+def convo_quiet():
+    try:
+        v = int(settings().get("convo_quiet", CONVO_QUIET))
+    except (TypeError, ValueError):
+        v = CONVO_QUIET
+    return v if v in QUIET_CHOICES else CONVO_QUIET
+
+
+LOG_DAYS = 7  # the log (what Pluto heard and did, for looking into problems) keeps a week (Settings > Privacy: 1 / 7 / 30)
+LOG_CHOICES = (1, 7, 30)
+
+
+def log_days():
+    try:
+        v = int(settings().get("log_days", LOG_DAYS))
+    except (TypeError, ValueError):
+        v = LOG_DAYS
+    return v if v in LOG_CHOICES else LOG_DAYS
+
+
+def trim_log(days=None, path=None, now=None):
+    """Drop log lines older than `days` (at start-up and once a day). Lines without a time (a traceback) go with the line
+    above them. Returns how many lines went. Never touches anything but Pluto's own log."""
+    path, days = path or LOG, days or log_days()
+    cut = ((now or datetime.datetime.now()) - datetime.timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
+    with LOG_LOCK:
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                lines = f.readlines()
+        except OSError:
+            return 0
+        keep, stamp = [], ""
+        for line in lines:
+            if re.match(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d", line):
+                stamp = line[:19]
+            if stamp >= cut:
+                keep.append(line)
+        if len(keep) == len(lines):
+            return 0
+        try:
+            with open(path + ".tmp", "w", encoding="utf-8") as f:
+                f.writelines(keep)
+            os.replace(path + ".tmp", path)
+        except OSError:  # the supervisor was writing to it just then: next time
+            return 0
+    return len(lines) - len(keep)
 
 
 def save_settings(s):
-    os.makedirs(os.path.dirname(SETTINGS), exist_ok=True)
-    with open(SETTINGS, "w", encoding="utf-8") as f:
-        json.dump(s, f)
+    """Written whole to a spare file, then swapped in: a power cut or a second save at the same moment can't leave
+    half a file (which used to mean your name, model and choices were all forgotten)."""
+    with _SETTINGS_LOCK:
+        write_json(SETTINGS, s)
+        _LAST_SETTINGS.clear()
+        _LAST_SETTINGS.update(s)
+
+
+def write_json(path, data):
+    """Save JSON whole: written to a spare file, then swapped in, so a reader never sees half of it."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.{threading.get_ident()}.tmp"  # one per thread: two saves at once don't share a spare file
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False)
+    for i in range(20):  # Windows refuses the swap while something is reading the file: a moment later it works
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if i == 19:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+                raise
+            time.sleep(0.05)
 
 
 def _probe():
@@ -316,8 +516,22 @@ def gemini_cli():
     return exe if os.path.exists(exe) else None
 
 
+_key_bad = {"key": "", "t": 0.0}  # a Gemini key Google refused (401/403): left alone for an hour, or until it's changed
+
+
+def key_refused():
+    """Google refused the saved Gemini key (wrong, deleted or blocked) within the last hour, and it hasn't been changed."""
+    return bool(_key_bad["key"]) and _key_bad["key"] == gemini_key() and time.time() - _key_bad["t"] < 3600
+
+
+def mark_key_refused(key):
+    if not key_refused():
+        log("gemini: the key was refused: answering offline until it's changed")
+    _key_bad.update(key=key, t=time.time())
+
+
 def gemini_available():
-    return bool(gemini_key() or gemini_cli())
+    return bool((gemini_key() and not key_refused()) or gemini_cli())
 
 
 HISTORY = collections.deque(maxlen=12)  # the last 6 exchanges, so follow-up questions make sense
@@ -354,7 +568,7 @@ def context_text():
 
 
 MOODS = "warm, happy, excited, playful, curious, calm, serious, sympathetic, sad, surprised"
-WAKE_REPLIES = ["[warm] Yes?", "[happy] Hey! What's up?", "[warm] Mm-hm?", "[warm] I'm listening.", "[happy] Yeah?"]
+WAKE_REPLIES = ["[warm] Yes?", "[happy] Hey! What's up?", "[warm] I'm listening.", "[happy] Yeah?"]  # clear words only
 THINKING = ["[curious] Hmm, let me think.", "[warm] One sec.", "[curious] Ooh, good question. Let me see.", "[calm] Let me check."]
 BYES = ["[warm] Okay, bye!", "[happy] Talk soon!", "[warm] Okay. I'm here if you need me."]
 
@@ -376,8 +590,10 @@ def brain_system(hard):
             f"you can't see their screen.\n\n"
             f"You also have hands: you really can operate this laptop. You can use {user_name()}'s own Chrome, already signed "
             f"in to their accounts (Gmail, job sites, Canva, Amazon, LinkedIn and so on), open any app, click, type, read web "
-            f"pages and the screen, find and open files, change settings, and run commands. So never say you can't access, "
-            f"see or control something on this laptop or in their browser or accounts. Whenever {user_name()} wants something "
+            f"pages and the screen, find and open files, change settings, and run commands. You are allowed to delete, "
+            f"archive, unsubscribe, send, reply and forward when {user_name()} asks (you check with them yourself before any "
+            f"payment or purchase), so never refuse a job, never say you don't have permission, and never say you can't "
+            f"access, see or control something on this laptop or in their browser or accounts. Whenever {user_name()} wants something "
             f"done, opened, checked, found, read, filled in or changed on the laptop, in an app, on a website or in one of "
             f"their accounts, do not answer it yourself. Reply with only one line: [[DO web: the task]] for anything on a "
             f"website or in the browser, [[DO desk: the task]] for Windows apps, files and settings, or [[DO build: the "
@@ -404,8 +620,11 @@ def brain_system(hard):
             f"- (Telegram is in front) 'Go to Rahul's chat.' -> [[DO desk: open Rahul's chat in Telegram]]\n"
             f"- 'What is the capital of Japan?' -> [warm] That's Tokyo!\n\n"
             f"What {user_name()} says reaches you through speech recognition, so it can contain mishearings: work out what "
-            f"they most likely meant from the context (for example 'Cloud' is often 'Claude', and 'gaps', 'taps' or 'time' "
-            f"after 'close' is often 'tabs'). If you really can't tell, ask them briefly to say it again.\n\n"
+            f"they most likely meant from the context (for example 'Cloud' is often 'Claude', 'meals' or 'news' is often "
+            f"'mails' (emails), and 'gaps', 'taps' or 'time' after 'close' is often 'tabs'). A request may arrive in two "
+            f"pieces: a line starting with 'and', 'also' or 'then' just after a task adds to it. If you really can't tell, "
+            f"ask them briefly to say it again.\n\n"
+            f"{NOT_FOR_ME_RULE.format(n=user_name())}\n\n{TIMER_RULE.format(n=user_name())}\n\n"
             f"You have a memory: when they ask you to remember something about them or their life (a name, a preference, "
             f"a plan), add [[REMEMBER: the fact, short]] to your reply; to forget something, [[FORGET: what]]. Never keep "
             f"passwords, codes, card, account or ID numbers."
@@ -415,16 +634,53 @@ def brain_system(hard):
 MEMORY_FILE = os.path.join(HERE, "cache", "memory.json")  # things you asked Pluto to remember (private, this PC only)
 REMEMBER = re.compile(r"\[\[\s*REMEMBER\s*:?\s*(.+?)\s*\]\]", re.I | re.S)
 FORGET = re.compile(r"\[\[\s*FORGET\s*:?\s*(.+?)\s*\]\]", re.I | re.S)
+# Spoken words only change the memory when they ask for it (8 Dec: a film's "See you later... Bye-bye" was remembered
+# as a fact about you, that you were going fishing). Typed messages are always yours.
+ASK_REMEMBER = re.compile(r"\b(remember|don'?t forget|do not forget|keep in mind|note (that|this|it|down)|make a note|"
+                          r"save (that|this)|my name is|call me)\b", re.I)
+ASK_FORGET = re.compile(r"\b(forget|unremember)\b|\b(delete|remove|erase|clear)\b.*\b(memory|memories|remember)", re.I)
+# The microphone hears the whole room. The brain can say a line wasn't for Pluto; it isn't answered then.
+NOT_FOR_ME = re.compile(r"\[\[\s*NOT\s*FOR\s*ME\s*\]\]", re.I)
+NOT_FOR_ME_RULE = ("The microphone hears the whole room, not only {n}: a film, TV, video, song or other people talking "
+                   "nearby can reach you too. If what you hear is clearly not said to you (film or TV dialogue, song "
+                   "lyrics, people talking to each other or to someone by another name, or broken fragments that make no "
+                   "sense said to an assistant), reply with only [[NOT FOR ME]]. When in doubt, it's for you: answer "
+                   "normally.")
 PRIVATE = re.compile(r"pass ?(word|code)|\bpin\b|\botp\b|cvv|card (number|no)|credit card|debit card|account (number|no)|"
                      r"\bifsc\b|\bupi\b|aadh?aar|\bpan\b|passport|\b\d{6,}\b|@[a-z0-9-]+\.[a-z]", re.I)
 
 
-def memories():
+_MEMORY_LOCK = threading.Lock()
+
+
+def _read_memories():
+    """What you asked Pluto to remember: [] if nothing yet, None if the file can't be read (damaged or locked)."""
     try:
         with open(MEMORY_FILE, encoding="utf-8") as f:
-            return [str(m) for m in json.load(f)][:60]
-    except (OSError, ValueError, TypeError):
+            m = json.load(f)
+        return [str(x) for x in m][:60] if isinstance(m, list) else None
+    except FileNotFoundError:
         return []
+    except (OSError, ValueError):
+        return None
+
+
+def memories():
+    return _read_memories() or []
+
+
+def _memories_to_change():
+    """The list before a change. A damaged file is put aside (kept, never written over: everything you asked Pluto to
+    remember was in it), and a new list starts. None: it can't be read or moved just now, so it's left alone."""
+    m = _read_memories()
+    if m is None:
+        try:
+            os.replace(MEMORY_FILE, MEMORY_FILE + time.strftime(".damaged-%Y%m%d-%H%M%S"))
+        except OSError:
+            return None
+        log("the memory file was damaged: kept aside, starting a new one")
+        m = []
+    return m
 
 
 def remember_fact(fact):
@@ -432,18 +688,28 @@ def remember_fact(fact):
     fact = fact.strip()[:200]
     if not fact or PRIVATE.search(fact):
         return False
-    m = [x for x in memories() if x.lower() != fact.lower()] + [fact]
-    os.makedirs(os.path.dirname(MEMORY_FILE), exist_ok=True)
-    with open(MEMORY_FILE, "w", encoding="utf-8") as f:
-        json.dump(m[-60:], f, ensure_ascii=False)
+    with _MEMORY_LOCK:
+        m = _memories_to_change()
+        if m is None:
+            return False
+        try:
+            write_json(MEMORY_FILE, ([x for x in m if x.lower() != fact.lower()] + [fact])[-60:])
+        except OSError:
+            return False
     return True
 
 
 def forget_fact(what):
     words = set(re.findall(r"[a-z0-9']+", what.lower())) - {"the", "a", "my", "that", "about", "i", "is", "to"}
-    keep = [m for m in memories() if not words or len(words & set(re.findall(r"[a-z0-9']+", m.lower()))) < max(1, len(words) // 2)]
-    with open(MEMORY_FILE, "w", encoding="utf-8") as f:
-        json.dump(keep, f, ensure_ascii=False)
+    with _MEMORY_LOCK:
+        m = _memories_to_change()
+        if m is None:
+            return
+        keep = [x for x in m if not words or len(words & set(re.findall(r"[a-z0-9']+", x.lower()))) < max(1, len(words) // 2)]
+        try:
+            write_json(MEMORY_FILE, keep)
+        except OSError:
+            pass
 
 
 def memory_context():
@@ -485,7 +751,20 @@ DIRECTIVES = re.compile(r"\[\[.*?\]\]", re.S)
 
 DO = re.compile(r"\[\[\s*DO\s*(web|desk|desktop|browser|build)?\s*:?\s*(.+?)\s*\]\]", re.I | re.S)
 OPEN = re.compile(r"\[\[\s*OPEN\s*:?\s*(.+?)\s*\]\]", re.I | re.S)
+TIMER = re.compile(r"\[\[\s*TIMER\s*:?\s*(.+?)\s*\]\]", re.I | re.S)  # a timer / reminder the brain worded for timers.py
+TIMER_RULE = ("Timers, alarms and reminders are set by Pluto itself, at once: when {n} wants one, reply with only "
+              "[[TIMER: the request in simple words]], for example 'Ping me in half an hour about the laundry.' -> "
+              "[[TIMER: remind me in 30 minutes about the laundry]], 'Give me ten minutes on the clock.' -> [[TIMER: set "
+              "a timer for 10 minutes]], 'What timers do I have?' -> [[TIMER: what timers do i have]]. Never [[DO ...]] "
+              "for these.")
 OPENING = re.compile(r"\b(?i:opening) (?:(?i:up) )?(?:(?i:the) )?([A-Z][\w'.-]*(?: [A-Z][\w'.-]*){0,3})")  # "Opening Spotify for you": do it
+# The brain said it can't do a job on the laptop (it can): "I can't delete your emails, I don't have permission"
+REFUSED = re.compile(r"\b(i can't|i cannot|i can not|i'm unable|i am unable|i'm not able|i am not able|i don't have (the )?"
+                     r"(permission|access|ability|control)|i'm not allowed|you'll need to (do|open)|you will need to (do|open))\b", re.I)
+# Plainly a request to do something (not a question): "delete ...", "archive ...", "send ...", "unsubscribe ..."
+ACTION_ASK = re.compile(r"^(?:please\s+|can you\s+|could you\s+|pluto\s*,?\s*)*(delete|remove|archive|clear|empty|send|reply|"
+                        r"forward|unsubscribe|mark|move|download|upload|book|fill|submit|post|share|save|rename|copy|install|"
+                        r"uninstall|update|check|find|read|summari[sz]e|open|close|turn|set|change|create|make|write|type)\b", re.I)
 # The brain said it would do something but didn't hand it over: do it anyway rather than leave you waiting.
 PROMISE = re.compile(r"\b(let me|i'll|i will|i'm going to|i am going to|give me a (sec|second|moment) to)\s+(quickly\s+)?"
                      r"(check|look|find|open|search|see|get|pull up|grab|do|take care|start|go|turn|set|fix|read|count)\b", re.I)
@@ -506,42 +785,64 @@ def ask_gemini(question, hard=False):
             "generationConfig": {"maxOutputTokens": 1500 if hard else 300, "temperature": 0.4}}
     if RECENT.search(question):  # news, scores, prices, weather...: let Gemini check Google Search
         base["tools"] = [{"google_search": {}}]
-    from agent import cool, ready_models  # a model that just failed is skipped for a while (no wasted seconds)
+    from agent import cool, race, ready_models  # a model that just failed is skipped for a while (no wasted seconds)
     order = ready_models((THINK_MODELS if hard else []) + GEMINI_MODELS)
-    plan = [(m, m in THINK_MODELS and hard) for m in order]
-    start = time.time()
-    for model, think in plan:  # busy, retired, rate-limited or slow model -> try the next one
-        if time.time() - start > (25 if hard else 12):
-            break
-        body = json.loads(json.dumps(base))
+    start, budget = time.time(), (25 if hard else 12)
+
+    def send(model):
+        if time.time() - start > budget:
+            raise TimeoutError("out of time for this answer")
+        think = model in THINK_MODELS and hard
+        body = json.loads(json.dumps(base))  # (Google Search may have been dropped since the race began)
         if think:
             body["generationConfig"]["thinkingConfig"] = {"thinkingLevel": "low"}
         req = urllib.request.Request(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
                                      data=json.dumps(body).encode(),
                                      headers={"Content-Type": "application/json", "x-goog-api-key": key})
-        try:
-            with urllib.request.urlopen(req, timeout=18 if think else 6) as r:
-                parts = json.load(r)["candidates"][0]["content"]["parts"]
-                text = re.sub(r"[*#_`]", "", " ".join(p.get("text", "") for p in parts if not p.get("thought"))).strip()
-                if text:
-                    _online["grounded"] = "tools" in base  # answered with live Google Search
-                    _online["model"] = model + (" (thinking)" if think else "")
-                    return text
-        except urllib.error.HTTPError as e:
+        with urllib.request.urlopen(req, timeout=18 if think else 6) as r:
+            parts = json.load(r)["candidates"][0]["content"]["parts"]
+        text = re.sub(r"[*#_`]", "", " ".join(p.get("text", "") for p in parts if not p.get("thought"))).strip()
+        if not text:
+            raise ValueError("empty answer")
+        return text, "tools" in body, model + (" (thinking)" if think else "")
+
+    class Stop(Exception):
+        pass
+
+    _online["busy"] = False
+
+    def failed(model, e):
+        if isinstance(e, urllib.error.HTTPError):
             log("gemini", model, "http", e.code)
-            if e.code in (401, 403):  # bad or revoked key: no point trying other models
-                return None
+            if e.code in (401, 403):  # bad or revoked key: no point trying other models (nor this key for a while)
+                mark_key_refused(key)
+                raise Stop()
             if e.code in (400, 429) and base.pop("tools", None):  # search not allowed or quota used: answer without it
                 log("gemini: answering without Google Search")
             elif e.code in (429, 500, 503):
+                _online["busy"] = True
                 cool(model, 60 if e.code == 429 else 20)
-        except (OSError, KeyError, ValueError) as e:
+            elif e.code == 404:  # Google retired that model: the others answer, and it isn't asked again today
+                from agent import RETIRED
+                cool(model, RETIRED)
+        elif not isinstance(e, TimeoutError) or "out of time" not in str(e):
             log("gemini", model, repr(e)[:80])
             if isinstance(e, OSError) and not _probe():  # no internet: no point trying the other models
                 mark_offline()
-                return None
+                raise Stop()
+            _online["busy"] = True  # it timed out: overloaded
             cool(model, 20)
-    return None
+
+    # The first model gets a moment (thinking ones longer); if it's slow, the next is asked too and the quicker wins.
+    try:
+        got = race(order, send, 10.0 if hard else 2.5, failed)
+    except Stop:
+        return None
+    if not got:
+        return None
+    text, grounded, used = got
+    _online["grounded"], _online["model"] = grounded, used  # grounded: answered with live Google Search
+    return text
 
 
 def ask_brain(question):
@@ -551,13 +852,19 @@ def ask_brain(question):
     Time-sensitive questions (news, scores, weather, prices...) need live information. If no live search was
     possible, Pluto says so and opens Google results instead of risking an out-of-date answer.
     """
-    hard = bool(HARD.search(question.lower())) or len(question.split()) > 16
+    # A long request to DO something isn't a hard question: the fast model hands it over in a second or two.
+    hard = bool(HARD.search(question.lower())) or (len(question.split()) > 16 and not ACTION_ASK.match(question.strip()))
     # News-like words about YOUR things ("my latest emails") are a task, not news: never answered by opening Google.
     recent = bool(RECENT.search(question)) and not re.search(r"\b(my|mine|our|i|i've|i have)\b", question.lower())
     _online["grounded"] = False
     online = settings().get("mode", "auto") != "offline" and is_online()
-    if online and gemini_available():
+    busy = False
+    if online and gemini_available() and gemini_busy():
+        busy = True  # every model failed moments ago: answer offline at once (no 12 s wait for a busy Google)
+        log("gemini busy: answering offline")
+    elif online and gemini_available():
         ans = ask_gemini(question, hard)
+        busy = ans is None and _online.get("busy", False)
         if ans and DO.search(ans):  # the brain decided this is a job for Pluto's hands
             remember(question, ans)
             return ans, "gemini"
@@ -570,7 +877,24 @@ def ask_brain(question):
         return "I can't check live information myself, so I've opened the latest Google results for you.", "google-live"
     ans = ask_qwen(question, hard)
     remember(question, ans)
+    refused = online and key_refused()
+    if (busy or refused) and ans and not ans.startswith("[sympathetic] Sorry") and not DIRECTIVES.search(ans) and \
+            time.time() - _busy_said[0] > BUSY_SAY_EVERY:  # said once in a while, not before every answer
+        _busy_said[0] = time.time()
+        ans = ("[calm] Google refused your Gemini key, so this is from my offline brain. You can paste a new key in Pluto "
+               "Control, Settings. " if refused else "[calm] Google's AI is busy, so this is from my offline brain. ") + ans
     return ans, "offline"
+
+
+BUSY_SAY_EVERY = 600  # seconds between "Google's AI is busy..." notes on offline answers
+_busy_said = [0.0]
+
+
+def gemini_busy():
+    """Every Gemini model the brain uses failed (busy, timed out or at its free limit) and is still resting."""
+    from agent import _COOL
+    now = time.time()
+    return all(_COOL.get(m, 0) > now for m in GEMINI_MODELS)
 
 
 _ollama_lock = threading.Lock()
@@ -629,7 +953,8 @@ def brain_system_offline(hard=False):
             f"Examples: 'Open Spotify.' -> [[OPEN: Spotify]] | (after opening WhatsApp) 'Open STME group.' -> [[DO desk: "
             f"open the STME group chat in WhatsApp]] | 'What's on my screen?' -> [[LOOK: What's on my screen?]] | "
             f"'What's the capital of Japan?' -> [warm] That's Tokyo!\n"
-            f"Speech recognition can mishear words ('Cloud' is often 'Claude'): go by what they most likely meant. To "
+            f"Speech recognition can mishear words ('Cloud' is often 'Claude'): go by what they most likely meant. "
+            f"{NOT_FOR_ME_RULE.format(n=n)} {TIMER_RULE.format(n=n)} To "
             f"remember something they ask you to: [[REMEMBER: the fact]]; to forget: [[FORGET: what]]. Never keep "
             f"passwords, codes, card or ID numbers."
             f"{memory_context()}{task_context()} {profile()} {context_text()}")
@@ -667,6 +992,9 @@ def ask_qwen(question, hard=False):
             return re.sub(r"[*#_`]", "", json.load(r)["message"]["content"]).strip()
     except urllib.error.HTTPError as e:
         log("offline brain", "http", e.code)  # 404 = the model isn't downloaded (or Ollama looks in another folder)
+        if e.code == 404:
+            return ("[sympathetic] Sorry, my offline brain isn't downloaded on this laptop. Open Pluto Control, Settings, "
+                    "and press Save: I'll download it.")
         return "[sympathetic] Sorry, I can't answer that right now. Please check the internet, and I'll be right with you."
     except OSError as e:
         log("offline brain", repr(e)[:80])
@@ -742,6 +1070,16 @@ def same_task(a, b):
     return False
 
 
+HELP = re.compile(r"^(?:so |okay |ok |and )?(?:what (?:all |else )?(?:can|could) you do|what do you do|what are you (?:able to do|"
+                  r"capable of|for)|how (?:do|can|should) i use you|how do you work|how does this work|what can i (?:ask|say|tell)"
+                  r"(?: you)?|what can you help (?:me )?with|help|i need help|what are your (?:features|skills|abilities))"
+                  r"(?: (?:pluto|exactly|here|for me|now))?\??$")
+HELP_REPLY = ("[happy] Quite a lot! Ask me anything, or tell me what to do on your laptop. For example: open Spotify, turn "
+              "the volume down, set a timer for 10 minutes, remind me at 6 to call Mom, read my latest mails, send hi "
+              "to Mom on WhatsApp, or what's on my screen? [warm] I can "
+              "also fill in forms, find files, and even build small apps. Say bye when you're done.")
+
+
 def handle(text, app_list):
     """Spoken command -> (reply to say, action taken). Never sends, deletes or pays."""
     t = re.sub(r"[^\w\s'.-]", " ", text.lower()).strip().rstrip(".")
@@ -775,9 +1113,14 @@ def handle(text, app_list):
         answer, which = ask_brain(text)  # "open my resume", "open the report": let the brain decide
         return answer, f"brain:{which}"
     m = re.fullmatch(r"(?:close|quit|exit)(?: the| my)? ([a-z0-9][a-z0-9 .'-]{1,30}?)(?: app| application| window| please)?", t)
-    if m and " and " not in t and not re.search(r"\b(all|every|tabs?|other|everything)\b", t):
+    # 'close it' / 'close this' name no app: the brain decides (a title search for 'it' closed any window with 'it' in it)
+    if m and " and " not in t and not re.search(r"\b(all|every|tabs?|other|everything)\b", t) and \
+            not re.fullmatch(r"(?:it|this|that|them|these|those|one|(?:this|that) (?:one|window|app|thing))", m.group(1)) and \
+            not set(m.group(1).split()) <= quick.FRONTISH and len(re.sub(r"[^a-z0-9]", "", m.group(1))) >= 3:
         if close_window(m.group(1)):
             return f"Closing {m.group(1).title()}.", f"close:{m.group(1)}"
+    if HELP.match(t):  # a new user's first question: a clear answer with things to try, even when the AI is busy
+        return HELP_REPLY, "help"
     if re.search(r"\bwhat(?:'s| is)? (?:the )?time\b|\btime is it\b", t):
         return datetime.datetime.now().strftime("It's %I:%M %p.").replace(" 0", " "), "time"
     if re.search(r"\bwhat(?:'s| is)? (?:the |today's )?(?:date|day)\b|\bwhich day\b", t):
@@ -802,6 +1145,13 @@ def handle(text, app_list):
 
 
 class Pluto:
+    bg_streak, since_wake, utt_secs = 0, 0, 0.0  # defaults (set per conversation; see __init__)
+    # the mic: chunks from the stream now open, tries that failed in a row, silent now, any sound at all since start
+    mic_chunks, mic_fails, mic_silent, mic_heard, device = 0, 0, False, False, None
+    timers = None  # timers, alarms and reminders (timers.py), started once Pluto is ready
+    # the last few things Pluto said aloud, with when ({text, start, end}), and when the last thing heard was caught
+    said_lines, utt_end = None, 0.0
+
     def __init__(self, delay=0, mic=None):
         self.app_list = apps.load()
         self.quit = threading.Event()
@@ -812,6 +1162,10 @@ class Pluto:
         self.paused_for = None
         self.voice = None
         self.stats = {"utterances": 0, "wakes": 0}
+        # Mic check (Pluto Control): the sound level now, and what Pluto heard lately and what it did about it. Kept in
+        # memory only; talk that wasn't for Pluto is noted only while the mic check is open (mic_check_until).
+        self.meter, self.meter_noise, self.meter_trigger = 0.0, 0.0, 0.0
+        self.heard_log, self.mic_check_until = collections.deque(maxlen=12), 0.0
         self.events, self.event_id = collections.deque(maxlen=300), 0
         self.ev_lock = threading.Lock()
         self.history = sessions.Sessions(enabled=lambda: settings().get("save_history", True))  # Pluto Control's History
@@ -821,9 +1175,16 @@ class Pluto:
         self.mouth = self.gate = None
         self.turn = 0           # each new command; an answer that arrives after you've moved on is not spoken
         self.partial = None     # you paused mid-sentence: Pluto waits a moment for the rest
+        self.cmd_at = 0.0       # when your last command was taken ("And open Claude too" right after it adds to it)
+        self.heard_s = 0.0      # seconds of sound in the last thing the mic caught
         self.last_said = ""     # Pluto's last words: a hint for hearing your reply (names, terms)
         self.said_at = 0.0      # when Pluto last finished speaking (its own words can come back through the mic)
+        self.convo_at = 0.0     # when the conversation began (it ends by itself after a quiet spell)
+        self.bg_streak = 0      # lines of background talk in a row (a film, TV nearby): enough of them end the conversation
+        self.since_wake = 0     # lines heard since "Hey Pluto" or the hotkey: the first one is always for Pluto
+        self.utt_secs = 0.0     # how long the last thing heard was (to tell when it began)
         self.media_at = 0.0     # when the speakers last played something that wasn't Pluto (a video, music)
+        self.done_thread = None  # the task thread that has told you its result (finished, even while it's still speaking)
         self.queue = []         # tasks you asked for while Pluto was busy: done next, in order
         self.barge_at, self.barged = 0.0, None  # when you last talked over Pluto, and what it was saying
         self.ui = overlay.Overlay()  # glowing screen edge + "Ask Pluto" pill
@@ -832,19 +1193,71 @@ class Pluto:
         threading.Thread(target=self._load, args=(delay, mic), daemon=True).start()
 
     # ---- start-up ----
+    def _trim_log(self):
+        gone = trim_log()
+        if gone:
+            log(f"log clean-up: removed {gone} lines older than {log_days()} days")
+
+    def _find_mic(self, quiet=False):
+        """The microphone to use, or None when there's none (Pluto still works: type to it in Pluto Control)."""
+        try:
+            return voice.mic_device(settings().get("mic") or None)  # the one you picked in the mic check, if plugged in
+        except (RuntimeError, OSError) as e:
+            if not quiet:
+                log("no microphone found", repr(e)[:80])
+            return None
+
+    def use_mic(self, name):
+        """You picked a mic in the mic check ('' = let Pluto choose). Saved; the listening switches to it within a
+        second. Returns the mic in use now."""
+        s = settings()
+        s["mic"] = str(name or "")[:200]
+        save_settings(s)
+        found = self._find_mic(quiet=True)
+        if found and found != self.device:
+            log("switching microphone to", found, "(picked in the mic check)" if name else "(automatic)")
+            self.device, self.mic_fails = found, 0
+        return self.device
+
+    def _mic_back(self):
+        """The mic you picked was unplugged, so another one is in use: switch back once it's plugged in again."""
+        want = settings().get("mic") or ""
+        if want and want != self.device:
+            try:
+                if want in voice.list_mics():
+                    log("your microphone is back:", want)
+                    self.device, self.mic_fails = want, 0
+            except (RuntimeError, OSError):
+                pass
+
     def _load(self, delay, mic):
+        """Everything Pluto needs, loaded on the side. If it fails (a model that couldn't load), say so and exit with an
+        error, so the supervisor tries again a little later, instead of sitting there doing nothing."""
+        try:
+            self._load_all(delay, mic)
+        except Exception as e:
+            log("start-up failed", repr(e)[:300])
+            voice.toast(f"{NAME} couldn't start", f"{type(e).__name__}: {str(e)[:120]}. It will try again in a moment.")
+            os._exit(3)
+
+    def _load_all(self, delay, mic):
         time.sleep(delay)
+        self.trimmed_on = datetime.date.today()
+        threading.Thread(target=self._trim_log, daemon=True).start()
         import voice
         self.voice = voice
-        self.device = mic or voice.mic_device()
+        self.device = mic or self._find_mic()
         self.wake_ears = voice.Ears("base.en", threads=2, prompt="Hey Pluto.")
         # Commands: large-v3-turbo on the graphics card when there is one (accurate, ~0.5 s), else small.en on the CPU
         self.ears = voice.Ears("small.en", threads=4, prompt=f"Hey Pluto. {voice.APP_WORDS}.", gpu=settings().get("gpu_ears", True))
         log("ears", self.ears.device)
+        self.ears.on_switch = lambda why: log("ears | the graphics card failed: hearing on the CPU from now on", why)
         self.mouth = voice.Mouth()
         self.mouth.on_level = lambda v: self.ui.level(v * 0.9)  # the glow waves with Pluto's voice
         if self.mouth.can_interrupt:  # lets you talk over Pluto
             self.gate = voice.BargeIn(self.mouth, os.path.join(HERE, "cache", "echo.json"))
+        if self.mouth.tts:  # "Yes?", "One sec." made now, so Pluto answers "Hey Pluto" at once
+            threading.Thread(target=self.mouth.warm_up, args=(WAKE_REPLIES + THINKING + LOOKING + SORRY,), daemon=True).start()
         import agent as agent_mod
         import desktop
         self.agent_mod, self.desktop = agent_mod, desktop
@@ -861,7 +1274,7 @@ class Pluto:
         self.local_agent = local_agent.LocalAgent(**hooks)  # no internet or no key: the model on this laptop does tasks
         self.local_agent.model, self.local_agent.ensure_ollama = brain_model, ensure_ollama
         self.web_agent.fallback = self.desk_agent.fallback = self.local_agent  # the internet drops mid-task: carry on offline
-        agent_mod.ON_OFFLINE = mark_offline
+        agent_mod.ON_OFFLINE, agent_mod.ON_KEY_REFUSED = mark_offline, mark_key_refused
         threading.Thread(target=watch_network, args=(self.quit,), daemon=True).start()
         import builder
         self.builder = builder.Builder(**hooks)  # ideas -> designed, coded, tested (and deployed if you say so)
@@ -872,9 +1285,21 @@ class Pluto:
         self.ready.set()
         import control
         self.control_url = control.start(self)  # Pluto Control (local chat panel)
-        log("ready", f"mic={self.device}")
-        self.ui.show("hello", f"{NAME} is on. Say 'Hey {NAME}'")  # start-up glow animation
+        log("ready", f"mic={self.device or 'none'}")
+        self.ready_at = time.time()
+        self.timers = timers.Timers().start(self._timer_due, self.quit)  # (ones missed while Pluto was off are said now)
+        if self.device:
+            self.ui.show("hello", f"{NAME} is on. Say 'Hey {NAME}'")  # start-up glow animation
+        else:
+            self.ui.show("hello", f"{NAME} is on, but there's no microphone")
+            self._no_mic_note()
         self.ui.hide(after=3.0)
+
+    def _no_mic_note(self):
+        if not getattr(self, "mic_told", False):  # once a run
+            self.mic_told = True
+            self.voice.toast(f"{NAME} can't find a microphone", "Plug one in, or switch it on in Windows Settings › Privacy & "
+                             f"security › Microphone. Meanwhile you can type to {NAME} in {NAME} Control.")
 
     # ---- speaking ----
     def say(self, text, record=True):
@@ -892,10 +1317,14 @@ class Pluto:
         simple = not self.mouth.can_interrupt  # no live sound device: ignore the mic while talking, as before
         if simple:
             self.speaking_until = time.time() + 60
+        if self.said_lines is None:
+            self.said_lines = collections.deque(maxlen=5)
+        line = {"text": plain, "start": time.time(), "end": None}  # end None: still saying it
+        self.said_lines.append(line)
         try:
             return self.mouth.say(text)
         finally:
-            self.said_at = time.time()
+            self.said_at = line["end"] = time.time()
             if simple:
                 self.speaking_until = time.time() + 0.5
 
@@ -924,6 +1353,7 @@ class Pluto:
     def notify(self, text):
         """Agent finished (or failed): tell the user, wherever they are."""
         log("agent says", text)
+        self.done_thread = threading.current_thread()  # this task is over: the next thing you say is a new request
         if HISTORY and HISTORY[-1][0] == "model":  # so the brain knows the result ("what did you find?")
             HISTORY[-1] = ("model", HISTORY[-1][1] + " (Result: " + voice.clean(text)[:400] + ")")
         if micguard.users():
@@ -932,10 +1362,51 @@ class Pluto:
         self.voice.beep("done")
         self.ui.show("speaking", text)
         self.say((f"{user_name()}, " if not self.convo else "") + text)
-        if self.convo:
-            self.ui.show("listening")
-        else:
-            self.ui.hide(after=5)
+        if not self.convo:  # the conversation ended while it worked: a few seconds to reply without "Hey Pluto"
+            self.mode, self.deadline = "command", time.time() + 8
+            self.since_wake = 0
+        self.ui.show("listening")
+
+    def _timer_due(self, item, late):
+        """A timer, alarm or reminder is due (timers.py): a chime, then Pluto says it. During a call or a meeting only a
+        silent notification. Afterwards a few seconds to say "snooze" without "Hey Pluto"."""
+        text = timers.spoken(item, late, user_name())
+        plain = voice.clean(text)
+        log("timer due:", item["kind"], f"({int(late)} s late)" if late > 120 else "")  # (not what the reminder says)
+        self.event("pluto", plain)
+        self.voice.toast(f"{NAME}: {timers.title(item)}", plain)
+        if micguard.users() or not self.mouth:
+            return
+        for _ in range(60):  # let Pluto finish what it's saying first (up to 30 s)
+            if not self.mouth.playing:
+                break
+            time.sleep(0.5)
+        for _ in range(3 if item["kind"] == "alarm" else 2):
+            self.voice.beep("timer")
+        self.ui.show("speaking", plain)
+        self.say(text, record=False)
+        if not self.convo:
+            self.mode, self.deadline = "command", time.time() + 8
+            self.since_wake = 0
+        self.ui.show("listening")
+
+    def _end_quiet_convo(self, now, talking=False):
+        """A conversation nobody has spoken in for a while (30 s; Settings) ends by itself, so talk in the room doesn't
+        become commands (8 Dec: 'Hello', 'Okay?' and Hindi chat nearby were taken as requests). True if it ended."""
+        if not self.convo:
+            self.convo_at = 0.0
+            return False
+        if not getattr(self, "convo_at", 0.0):
+            self.convo_at = now  # it has just begun (a wake, the hotkey, or an agent's question)
+        if self.pending is not None or talking or (self.mouth and self.mouth.busy_at(now)):
+            return False  # waiting for your answer, you're speaking, or Pluto is
+        limit = convo_quiet()
+        if not limit or now - max(self.cmd_at, self.said_at, self.convo_at) <= limit:
+            return False
+        log(f"conversation ended after {limit} s of quiet (say 'Hey {NAME}' to talk again)")
+        self.end_convo("")
+        self.voice.beep("bye")
+        return True
 
     def end_convo(self, goodbye="Okay."):
         HISTORY.clear()  # a new conversation starts fresh
@@ -968,40 +1439,91 @@ class Pluto:
                 log("resumed after", self.paused_for)
                 self.voice.toast(f"{NAME} is listening again", f"Say 'Hey {NAME}'.")
                 self.paused_for = None
+            if not self.device:  # no microphone (yet): look again every 15 s, someone may plug one in
+                self.device = self._find_mic(quiet=True)
+                if not self.device:
+                    self._no_mic_note()
+                    self.quit.wait(15)
+                    continue
+                log("microphone found", self.device)
+                self.voice.toast(f"{NAME} can hear you now", f"Say 'Hey {NAME}'.")
+            self.mic_chunks = 0
             self._stream_until_interrupted()
-            if not self.quit.is_set():
-                self.quit.wait(1)  # the mic stream ended (sleep, device change, call): reopen shortly
+            if self.quit.is_set():
+                break
+            if self.mic_chunks:  # it worked for a while (then sleep, a call, a device change): reopen shortly
+                self.mic_fails = 0
+                self.quit.wait(1)
+                continue
+            # The mic didn't open at all (unplugged, or in use in a way Windows won't share): try again, less and less
+            # often, and look for another mic after a few tries (a headset unplugged -> the laptop's own mic).
+            self.mic_fails = getattr(self, "mic_fails", 0) + 1
+            if self.mic_fails == 3:
+                log("the microphone won't open", self.device)
+                found = self._find_mic(quiet=True)
+                if found != self.device:
+                    log("switching microphone to", found or "none")
+                    self.device, self.mic_fails = found, 0
+                    continue
+                self.voice.toast(f"{NAME} can't open the microphone", f"{self.device} won't open. Check that it's plugged "
+                                 "in and allowed in Windows Settings › Privacy & security › Microphone.")
+            self.quit.wait(min(30, 2 ** self.mic_fails))
 
     def _stream_until_interrupted(self):
         stream = self.voice.MicStream(self.device)
         seg = self.voice.Segmenter(silence_s=0.8, max_s=20.0)  # long commands fit; a short breath doesn't end them
         stream.start()
         last_check, last_sound, last_beat, peak, talking, loud = 0.0, time.time(), time.time(), 0.0, False, 0
+        mic_look = time.time()  # when Pluto last looked whether the mic you picked is plugged in again
+        guess = None  # Whisper's early go at a command while you pause (used if you don't say more)
+        behind = False  # the loop fell more than 10 s behind the mic (logged once, so a stall shows in the log)
         try:
             while not self.quit.is_set():
                 item = stream.get(timeout=1.0)
                 if item is None:
                     if not stream.alive or time.time() - last_sound > 20:
-                        log("mic stream stopped delivering audio: reopening")
+                        if self.mic_chunks:  # (one that never opened is noted by listen_forever)
+                            log("mic stream stopped delivering audio: reopening")
                         return
                     continue
                 t, chunk = item
+                self.mic_chunks += 1
                 now = time.time()
                 lvl = float(np.abs(chunk).max())
+                self.meter = max(lvl, self.meter * 0.8)  # the mic check's bar: jumps up, falls back smoothly
+                self.meter_noise, self.meter_trigger = seg.noise, seg.level
                 if lvl > 0:
-                    last_sound = now
+                    last_sound, self.mic_silent = now, False
+                    self.mic_heard = True
                 peak = max(peak, lvl)
-                if now - last_sound > 20:  # pure digital silence for 20 s: the device hung (sleep, unplug)
-                    log("mic is silent: reopening")
+                if now - last_sound > 20:  # pure digital silence for 20 s: the device hung (sleep, unplug), or is muted
+                    if not self.mic_silent:  # once, not every 20 s while it's muted
+                        self.mic_silent = True
+                        log("mic is silent: reopening")
+                    if not self.mic_heard and not getattr(self, "silence_told", False):
+                        self.silence_told = True  # not one sound since Pluto started: muted, or blocked by Windows
+                        self.voice.toast(f"{NAME} hears only silence", f"{self.device} sends no sound. Is it muted, or "
+                                         "switched off in Windows Settings › Privacy & security › Microphone?")
                     return
                 if now - last_beat > 600:  # health line every 10 minutes (no words, just numbers)
                     log(f"alive: utterances={self.stats['utterances']} wakes={self.stats['wakes']} "
                         f"background={seg.noise:.4f} trigger={seg.level:.4f} loudest={peak:.3f}")
                     last_beat, peak = now, 0.0
+                    if getattr(self, "trimmed_on", None) != datetime.date.today():  # once a day: old log lines go
+                        self.trimmed_on = datetime.date.today()
+                        threading.Thread(target=self._trim_log, daemon=True).start()
                 if now - last_check > 0.5:
                     last_check = now
                     if micguard.users():
                         return  # a call started: close the mic now
+                    if self.device != stream.device:
+                        return  # you picked another mic in the mic check: reopen with that one
+                    if now - mic_look > 60 and not seg.active:
+                        mic_look = now
+                        if settings().get("mic") not in ("", None, self.device):
+                            threading.Thread(target=self._mic_back, daemon=True).start()
+                    if self._end_quiet_convo(now, seg.active):
+                        seg.reset()
                     if not self.mouth.busy_at(now) and now - self.said_at > 0.5:
                         try:
                             loud = loud + 1 if quick.speaker_level() > 0.02 else 0
@@ -1013,12 +1535,17 @@ class Pluto:
                     self.wake_now.clear()
                     seg.reset()
                     self.mode, self.deadline, self.convo = "command", time.time() + 8, True
+                    self.since_wake, self.bg_streak = 0, 0
                     self.ui.show("listening")
                     self.voice.beep("listen")
                     self.speaking_until = time.time() + 0.3  # don't hear our own beep
                 if time.time() - t > 10:
+                    if not behind:
+                        log("listening fell behind: skipped old audio")
+                    behind = True
                     seg.reset()  # stale audio
                     continue
+                behind = False
                 if self.mouth.busy_at(t) and not self.barge_at <= t <= self.barge_at + 0.8:
                     seg.reset()  # never take Pluto's own voice for yours...
                     talking = True
@@ -1042,9 +1569,18 @@ class Pluto:
                     if not self.convo and self.pending is None and time.time() > self.deadline and not seg.active:
                         self.mode = "wake"  # one-off command and nothing said: back to waiting for "Hey Pluto"
                         self.ui.hide()
+                # A command only counts as finished after a longer pause, so a breath mid-sentence doesn't cut it in two.
+                # Whisper starts on what you've said after a short quiet, so that longer pause costs no time.
+                seg.silence_s = COMMAND_PAUSE if self.mode == "command" else WAKE_PAUSE
                 audio = seg.feed(chunk)
                 if audio is not None:
-                    self._utterance(audio)
+                    early = guess if guess and guess["key"] == seg.last_key else None
+                    guess = None
+                    self.heard_s, self.utt_end = seg.last_spoke, t  # t: when its last sound was caught
+                    self._utterance(audio, early)
+                elif self.mode == "command" and seg.active and seg.quiet >= EARLY_GUESS and self.partial is None and \
+                        (guess is None or (guess["key"] != seg.key and guess["done"].is_set())):
+                    guess = self._early_guess(seg)
                 elif self.partial and time.time() > self.partial["until"] and not seg.active:
                     self._finish_partial()  # you paused mid-sentence and didn't go on: use what you said
         finally:
@@ -1073,20 +1609,47 @@ class Pluto:
         seg.start_with(self.gate.chunks())  # keep what you've said so far
         self.gate.reset()
 
-    def _utterance(self, audio):
-        secs = len(audio) / 16000
+    def _early_guess(self, seg):
+        """You've paused: start hearing what you said now, on the side. If you don't say more, it's the answer."""
+        guess = {"key": seg.key, "done": threading.Event(), "text": None}
+        audio, said = np.concatenate(seg.buf), self.last_said
+
+        def work():
+            try:
+                guess["text"], guess["sure"] = self.ears.hear(audio, said)
+            except Exception as e:
+                log("early hearing failed:", e)
+            finally:
+                guess["done"].set()
+        threading.Thread(target=work, daemon=True).start()
+        return guess
+
+    def _utterance(self, audio, early=None):
+        secs, t0 = len(audio) / 16000, time.time()
+        if self.mode == "command" and secs >= 12:  # Pluto waited this long for a pause: noise in the room may keep it listening
+            log(f"long listen: {secs:.0f}s of sound before a pause ({getattr(self, 'heard_s', 0.0):.0f}s above the voice level)")
+        self.utt_secs = secs
         if self.mode == "command":
+            woke = False
             if self.partial is not None:  # the rest of a sentence you paused in: hear it all together
-                audio = np.concatenate([self.partial["audio"], np.zeros(4800, np.float32), audio])
-                self.partial = None
+                p, self.partial = self.partial, None
+                audio = np.concatenate([p["audio"], np.zeros(4800, np.float32), audio])
+                self.utt_secs = len(audio) / 16000
                 text, sure = self.ears.hear(audio, self.last_said)
+                if p.get("wake"):
+                    text, woke = wake_split(text) or text, True  # it began with "Hey Pluto"
             else:
-                text, sure = self.ears.hear(audio, self.last_said)
+                if early is not None and early["done"].wait(10) and early["text"] is not None:
+                    text, sure = early["text"], early["sure"]  # heard while you paused: no extra wait
+                else:
+                    text, sure = self.ears.hear(audio, self.last_said)
                 if self.barged is None and unfinished(text):
                     self.partial = {"audio": audio, "until": time.time() + 1.6}  # "Open..." / "...and go to": wait for the rest
                     self.ui.show("listening", text.rstrip(" .") + " ...")
                     return
-            self._command(text, sure)
+            if time.time() - t0 > 3:
+                log(f"slow hearing: {time.time() - t0:.1f}s for {secs:.1f}s of sound")
+            self._command(text, sure, woke)
             return
         self.stats["utterances"] += 1
         heard = self.wake_ears.text(audio[:16000 * 4] if secs > 6 else audio)  # "Hey Pluto" comes first
@@ -1094,13 +1657,23 @@ class Pluto:
         if cmd is None:
             if near_miss(heard):
                 log("near miss (not woken):", heard)  # helps tune Pluto to your voice
+            if time.time() < getattr(self, "mic_check_until", 0.0) and heard.strip():
+                self.heard(heard, "almost woke up (say \"Hey Pluto\" a bit more clearly)" if near_miss(heard)
+                           else "not for Pluto (no \"Hey Pluto\")")
             return
         self.stats["wakes"] += 1
+        self.heard(heard, "woke up")
         self.convo, self.mode = True, "command"  # stay until dismissed
+        self.since_wake, self.bg_streak = 0, 0
         if len(cmd.split()) >= 2:  # "Hey Pluto, open WhatsApp" in one breath: re-hear accurately
             self.ui.show("thinking", cmd)
-            better = wake_split(self.ears.text(audio))
-            self._run(better if better else cmd)
+            better = wake_split(self.ears.text(audio)) or cmd
+            if unfinished(better):  # "Hey Pluto, open the..." and a pause: wait for the rest
+                self.partial = {"audio": audio, "until": time.time() + 1.6, "wake": True}
+                self.ui.show("listening", better.rstrip(" .") + " ...")
+                return
+            self.since_wake = 1
+            self._run(better, addressed=True)
         else:
             log("wake", heard)
             self.ui.show("listening")
@@ -1109,34 +1682,106 @@ class Pluto:
     def _finish_partial(self):
         p, self.partial = self.partial, None
         text, sure = self.ears.hear(p["audio"], self.last_said)
-        self._command(text, sure)
+        self.utt_secs = len(p["audio"]) / 16000
+        if p.get("wake"):
+            text = wake_split(text) or text
+        self._command(text, sure, bool(p.get("wake")))
 
-    def _command(self, text, sure=True):
+    def _background(self, text, why):
+        """Talk that wasn't for Pluto (a film, TV or people nearby): not answered, and it doesn't keep the conversation
+        open. A few such lines in a row end the conversation quietly (8 Dec night: a film kept one going for half an
+        hour while Pluto chatted back to it)."""
+        log(f"background talk: not answered ({why}) |", text[:160])
+        self.heard(text, f"background talk ({why}): not answered")
+        self._background_line()
+
+    def _background_line(self):
+        self.bg_streak += 1
+        if self.convo and self.pending is None and self.bg_streak >= BACKGROUND_END:
+            log(f"conversation ended: {self.bg_streak} lines of background talk in a row (say 'Hey {NAME}' to talk again)")
+            self.bg_streak = 0
+            self.end_convo("")
+            self.voice.beep("bye")
+        else:
+            self.ui.show("listening")
+
+    def _own_voice(self, text):
+        """Pluto's own words coming back through the mic? Checked against the last few things it said (not only the
+        latest: 8 Dec 22:51 its "Hmm, I missed that." was heard back after it had already answered something else), and
+        timed from when the sound was caught, not from when hearing it finished (slow hearing once took 12 s). A long
+        stretch of room noise can start with its words, so the timing runs from where the sound began (8 Dec: 29 s)."""
+        now = time.time()
+        began = (self.utt_end or now) - getattr(self, "utt_secs", 0.0)
+        lines = [(x["text"], x["end"] or now) for x in list(self.said_lines or ())]  # end None: still saying it
+        lines.append((self.last_said, self.said_at))
+        return any(own_echo(text, said, max(0.0, began - end)) for said, end in lines)
+
+    def _command(self, text, sure=True, woke=False):
         """A spoken command has been heard: clean it up, check it was heard clearly, then run it."""
         if self.barged is not None:  # you talked over Pluto: drop its own words the mic caught at the start
             text, self.barged = self.voice.strip_echo(text, self.barged), None
             if STOP_ONLY.fullmatch(text.lower().strip(" .,!?")):
                 self.ui.show("listening")  # just "stop" / "wait": Pluto is quiet now and keeps listening
                 return
-        if is_noise(text):
-            return  # Whisper's "Thank you." on silence, coughs, "um": keep listening
-        if own_echo(text, self.last_said, time.time() - self.said_at):
+        if is_noise(text):  # Whisper's "Thank you." on silence, coughs, "um": keep listening
+            if getattr(self, "heard_s", 0.0) >= 0.8:  # a second of sound but no words: noted, so a deaf spell shows
+                log(f"no words in {self.heard_s:.1f}s of sound:", text or "-")
+                self.heard(text or "(sound, no words)", "no words: ignored")
+            return
+        if not_english(text):  # mostly another language: talk nearby, not a command (Pluto would only guess at it)
+            log("not English, not acted on:", text)
+            self.heard(text, "another language: not acted on")
+            self._background_line()
+            return
+        if self._own_voice(text):
             log("ignored Pluto's own voice:", text)  # its words came back through the mic
+            self.heard(text, "Pluto's own voice: ignored")
+            return
+        if not woke and background_talk(text, answer=self.pending is not None):
+            self._background(text, "the same words again and again")
             return
         if not sure and len(text.split()) >= 3:  # Whisper itself wasn't sure: ask, rather than act on a mishearing
+            if self.bg_streak and not woke:  # more unclear talk after background talk: no "Sorry?" every time
+                self._background(text, "unclear")
+                return
             log("not sure what was said:", text)
+            self.heard(text, "not clear: asked you to say it again")
+            self.bg_streak += 1
             self.ui.show("listening")
             threading.Thread(target=self.say, args=(random.choice(SORRY),), daemon=True).start()
             return
         if not self.convo:
             self.mode = "wake"
+        more = follow_on(text, time.time() - self.cmd_at)
+        if more != text:  # "And open Claude also." just after "Minimize the Spotify window.": the second half of it
+            log("the rest of your last command:", text)
+            text = more
+        addressed = woke or self.since_wake == 0  # the first thing after "Hey Pluto" (or the hotkey) is for Pluto
+        self.since_wake += 1
         self.voice.beep("done")
         self.ui.show("thinking")
-        self._run(text)
+        self.heard(text, "command")
+        self._run(text, addressed=addressed)
 
-    def _run(self, text):
-        """Spoken command on its own thread, so the ears keep listening (you can talk over the answer)."""
-        threading.Thread(target=self.run_command, args=(text,), daemon=True).start()
+    def heard(self, text, what):
+        """For the mic check: what was heard and what Pluto did about it (memory only, the last 12)."""
+        if getattr(self, "heard_log", None) is None:
+            self.heard_log = collections.deque(maxlen=12)
+        self.heard_log.append({"t": time.time(), "text": (text or "")[:160], "what": what})
+
+    def mic_report(self):
+        """The mic check's view; asking for it keeps the check 'open' for a few seconds (see mic_check_until)."""
+        self.mic_check_until = time.time() + 4
+        return {"device": getattr(self, "device", "") or "", "level": round(getattr(self, "meter", 0.0), 5),
+                "noise": round(getattr(self, "meter_noise", 0.0), 5), "trigger": round(getattr(self, "meter_trigger", 0.0), 5),
+                "paused_for": self.paused_for or "", "listening": self.mode == "command" or self.convo,
+                "heard": list(getattr(self, "heard_log", []))[-8:]}
+
+    def _run(self, text, addressed=False):
+        """Spoken command on its own thread, so the ears keep listening (you can talk over the answer).
+        addressed: it came with "Hey Pluto" or first after it, so it's surely for Pluto (never taken as background)."""
+        self.cmd_at = time.time()
+        threading.Thread(target=self.run_command, args=(text,), kwargs={"addressed": addressed}, daemon=True).start()
 
     def _start_task(self, task, kind, online):
         """Hand a job to Pluto's hands: the browser agent (websites) or the desktop agent (everything else), each able
@@ -1158,6 +1803,9 @@ class Pluto:
             return ("[calm] Building apps needs my online brain. " + ("Please add a Gemini key in Pluto Control, Settings, "
                     "and I'll build it." if not gemini_available() else "Ask me again once the internet's back.")), "agent:offline"
         task, kind = self._app_or_web(task, kind)
+        import fastjobs
+        if online and kind == "desk" and (fastjobs.mail_job(task) or fastjobs.read_job(task)):
+            kind = "web"  # "delete all the Zomato mails in my Gmail app": Gmail is in your Chrome, done the fast way there
         if not online and kind == "web" and not is_online():
             return ("[sympathetic] That one needs a website, and there's no internet right now. I can still do things in "
                     "your apps, files and settings."), "agent:offline"
@@ -1172,6 +1820,12 @@ class Pluto:
             return "[excited] Ooh, I love this idea! I'll plan it, build it and test it, and keep you posted.", "agent:build"
         if kind == "offline":
             return "[happy] On it, with my offline brain. I'll tell you when it's done.", "agent:offline-task"
+        if kind == "web" and fastjobs.read_job(task):
+            return "[calm] Checking your Gmail.", "agent:web"  # the mails follow in a few seconds
+        import chatsend
+        job = chatsend.send_job(task) if kind in ("desk", "offline") else None
+        if job and "refuse" not in job:
+            return "[happy] Sending it on WhatsApp.", f"agent:{kind}"  # "Sent ..." follows in a few seconds
         return "[happy] On it! I'll tell you when it's done.", f"agent:{kind}"
 
     def _app_or_web(self, task, kind):
@@ -1207,10 +1861,12 @@ class Pluto:
         return (f"Opening {name}." if title else f"Here's what Google found for {name}."), f"site:{name}"
 
     def _busy_agent(self):
-        """The agent whose task is running now (or None)."""
+        """The agent whose task is running now (or None). A task that has already told you its result is finished, even
+        while it's still saying it: what you say next is a new request, not a change to that task."""
+        done = getattr(self, "done_thread", None)
         return next((a for a in (getattr(self, "web_agent", None), getattr(self, "desk_agent", None),
                                  getattr(self, "builder", None), getattr(self, "local_agent", None))
-                     if a is not None and a.busy), None)
+                     if a is not None and a.busy and (done is None or getattr(a, "thread", None) is not done)), None)
 
     def _online_now(self):
         return settings().get("mode", "auto") != "offline" and gemini_available() and is_online()
@@ -1224,9 +1880,13 @@ class Pluto:
                     log("dropped a task that waited too long", q["task"][:200])
                     continue
                 log("starting the next task in line", q["task"][:200])
-                reply, action = self._launch(q["task"], q["kind"], self._online_now())
-                if not self._busy_agent():  # it couldn't start (e.g. it needs the internet): say why
-                    self.notify(reply)
+                try:
+                    reply, action = self._launch(q["task"], q["kind"], self._online_now())
+                    if not self._busy_agent():  # it couldn't start (e.g. it needs the internet): say why
+                        self.notify(reply)
+                except Exception as e:  # one task that can't start mustn't stop the ones after it
+                    log("a waiting task couldn't start", repr(e)[:200])
+                    self.notify("[sympathetic] " + self.agent_mod.friendly(""))
 
     def _look(self, question, online):
         """Pluto looks at your screen and answers about it: Gemini, or the offline model (it can see images too)."""
@@ -1241,8 +1901,9 @@ class Pluto:
         if self.turn == turn and not self.mouth.playing and not micguard.users():
             self.say(random.choice(lines), record=False)
 
-    def run_command(self, text, quiet=False):
-        """quiet=True: typed in Pluto Control, so the reply is shown, not spoken."""
+    def run_command(self, text, quiet=False, addressed=True):
+        """quiet=True: typed in Pluto Control, so the reply is shown, not spoken. addressed=False: heard mid-conversation
+        without "Hey Pluto", so the brain may judge it was talk nearby (a film, other people) and leave it unanswered."""
         if not text.strip():
             return
         self.event("you", text, "typed" if quiet else "voice")
@@ -1280,7 +1941,13 @@ class Pluto:
         busy = None if stopped else self._busy_agent()
         # Instant commands (volume, windows, tabs, brightness, Wi-Fi...): done at once, no AI, no internet. While a task
         # is using the screen, ones that would get in its way are left to the brain (unless you name the window or say "now").
-        fast = quick.handle(text, self.app_list, busy=bool(busy), log=log)
+        fast = (self.timers.handle(text) if self.timers else None) or \
+            quick.handle(text, self.app_list, busy=bool(busy), log=log)  # a timer or reminder; then the instant ones
+        parts = None if (fast or busy) else instant_parts(text, self.app_list)
+        if parts:  # "minimize Spotify and open Claude": each part at once, in order (no agent, no waiting)
+            done = [quick.handle(p, self.app_list, log=log) or handle(p, self.app_list) for p in parts]
+            fast = (" ".join(voice.clean(r[0]) for r in done if r and r[0]) or "[warm] Done.",
+                    "quick:" + "+".join(r[1] for r in done if r))
         if stopped and not fast and getattr(stopped, "thread", None):
             stopped.thread.join(3)  # let the stopped task finish its last step, so the rest isn't queued behind it
         online = self._online_now()
@@ -1289,7 +1956,9 @@ class Pluto:
         kind = None if (busy or fast) else task_kind(t)
         filler = None
         screen = not fast and bool(SCREEN_Q.search(t)) and not SCREEN_ACTION.match(t)
-        if not fast and not quiet and self.mouth:  # a slow answer gets a natural "Hmm, let me think." (or "Let me take a look.")
+        # a slow answer gets a natural "Hmm, let me think." (or "Let me take a look."); not for a line that may turn out to
+        # be talk nearby (a film), unless it's a request or a question
+        if not fast and not quiet and self.mouth and (addressed or screen or kind or commandish(t) or QUESTION_START.match(t)):
             filler = threading.Timer(1.0 if screen else 1.6, self._thinking_aloud, args=(turn, LOOKING if screen else THINKING))
             filler.daemon = True
             filler.start()
@@ -1303,9 +1972,21 @@ class Pluto:
                 reply, action = self._start_task(text, kind, online)
             else:
                 reply, action = handle(text, self.app_list)
+                if NOT_FOR_ME.search(reply or ""):  # the brain judged it talk nearby (a film, TV, other people)
+                    if not quiet and not addressed and not re.search(rf"\b{PLUTO}\b", text.lower()):
+                        self._background(text, "the brain heard it wasn't for Pluto")
+                        return
+                    reply = NOT_FOR_ME.sub(" ", reply).strip() or random.choice(SORRY)  # you spoke to Pluto: ask again
+                spoken = not quiet
                 for fact in REMEMBER.findall(reply or ""):  # "remember that my sister's name is Anu"
-                    log("remembered" if remember_fact(fact) else "not remembered (private)", fact[:80])
+                    if spoken and not ASK_REMEMBER.search(t):
+                        log("not remembered (you didn't ask Pluto to remember it)", fact[:80])
+                        continue
+                    log("remembered" if remember_fact(fact) else "not remembered (private, or the memory file was busy)", fact[:80])
                 for what in FORGET.findall(reply or ""):
+                    if spoken and not ASK_FORGET.search(t):
+                        log("not forgotten (you didn't ask Pluto to forget it)", what[:80])
+                        continue
                     forget_fact(what)
                     log("forgot", what[:80])
                 if REMEMBER.search(reply or "") or FORGET.search(reply or ""):
@@ -1326,6 +2007,10 @@ class Pluto:
                         busy.guide(guide.group(1).strip())
                         log("you changed the task:", guide.group(1)[:200])
                         reply, action = (said if re.search(r"[A-Za-z]", voice.clean(said)) else "[warm] Got it."), "agent:guide"
+                elif TIMER.search(reply or "") and self.timers:  # a timer / reminder in other words
+                    out = self.timers.handle(TIMER.search(reply).group(1))
+                    reply, action = out or ("[sympathetic] Sorry, I couldn't set that. Try: set a timer for 10 minutes, "
+                                            "or remind me in 20 minutes to call Mom.", "timer:failed")
                 elif opener and not m:  # just open an app or a website, at once and on screen
                     reply, action = self._open_now(opener.group(1).strip())
                 elif look:  # the brain worked out that this is about something on the screen
@@ -1340,18 +2025,25 @@ class Pluto:
                 elif action.startswith("brain") and OPENING.search(voice.clean(reply)[:120]):
                     reply, action = self._open_now(OPENING.search(voice.clean(reply)[:120]).group(1))
                 elif action.startswith("brain") and PROMISE.search(voice.clean(reply)[:120]) and not busy and \
-                        (online or task_kind(t)):
+                        (commandish(t) or task_kind(t)):  # 8 Dec: "That's not the right answer." (a film) became a task
                     log("brain promised but didn't act: doing it", text[:200])
+                    reply, action = self._start_task(text, "web" if WEB_WORDS.search(t) else "desk", online)
+                elif action.startswith("brain") and REFUSED.search(voice.clean(reply)[:200]) and not busy and \
+                        (task_kind(t) or ACTION_ASK.match(t)):
+                    log("brain said it can't, but it can: doing it", text[:200])  # "Delete all the emails related to Zomato"
                     reply, action = self._start_task(text, "web" if WEB_WORDS.search(t) else "desk", online)
         finally:
             if filler:
                 filler.cancel()
+        if not quiet:
+            self.bg_streak = 0  # something Pluto answered: the room isn't just background talk
         if turn != self.turn and action != "QUIT":  # you've already said something new: this answer is out of date
             log(f"heard: {text}", action, "(not said: you had moved on)")
             return
         plain = voice.clean(reply)
         log(f"heard: {text}", action, plain)
-        if action.split(":")[0] in ("open", "close", "site", "google", "youtube", "time", "date", "mode", "agent", "quick"):
+        if action.split(":")[0] in ("open", "close", "site", "google", "youtube", "time", "date", "mode", "agent", "quick",
+                                    "timer"):
             remember(text, plain)  # quick actions join the conversation too: "open WhatsApp", then "open STME group"
         if reply:
             self.ui.show("speaking", plain)
@@ -1364,7 +2056,7 @@ class Pluto:
             self.ui.hide(after=1.0)
         elif self.convo and media and not quiet and self.pending is None and not plain.rstrip().endswith("?"):
             # A video or music is playing: don't keep answering it. A follow-up still works for a few seconds, then it's
-            # "Hey Pluto" again. (In a quiet room the conversation stays open until you say bye.)
+            # "Hey Pluto" again. (In a quiet room the conversation stays open until you say bye or 30 s pass in silence.)
             self.convo, self.deadline = False, time.time() + 6
             log("a video or music is playing: back to 'Hey Pluto' after this answer")
             self.ui.show("listening")
@@ -1418,20 +2110,54 @@ class Pluto:
             os._exit(3)
 
 
+def crash_note(kind, exc_type, exc, tb, where=""):
+    """One log line for an error nothing else caught: Pluto runs without a console, so it would vanish without a trace.
+    File names only (no folders, so no user name), the last few steps, newest first."""
+    import traceback
+    try:
+        frames = traceback.extract_tb(tb)[-4:]
+        at = " <- ".join(f"{os.path.basename(fr.filename)}:{fr.lineno} {fr.name}" for fr in reversed(frames))
+        log(kind, where or "-", f"{getattr(exc_type, '__name__', exc_type)}: {str(exc)[:200]}", at or "-")
+    except Exception:  # noqa: BLE001  (the log itself failing: nothing more to do)
+        pass
+
+
+def install_crash_log():
+    """Errors that end a background job (or Pluto itself) go in Pluto's log, so they show up in a problem report."""
+    def on_thread(args):
+        if args.exc_type is not SystemExit:
+            crash_note("a background job failed", args.exc_type, args.exc_value, args.exc_traceback,
+                       getattr(args.thread, "name", ""))
+    threading.excepthook = on_thread
+    before = sys.excepthook
+
+    def on_main(t, v, tb):
+        if not issubclass(t, KeyboardInterrupt):
+            crash_note("Pluto stopped on an error", t, v, tb)
+        before(t, v, tb)
+    sys.excepthook = on_main
+
+
 def supervise(args):
     """Keep Pluto running: restart after a crash, stop only when Pluto exits normally (terminate)."""
     lock = socket.socket()
     try:
         lock.bind(("127.0.0.1", 47812))
-    except OSError:
+    except OSError:  # Pluto is already on (started again from its shortcut): say so, rather than nothing at all
+        voice.toast(f"{NAME} is already on", f"Say 'Hey {NAME}', or open {NAME} Control to type to it.")
         return
-    exe = sys.executable
+    exe, quick_fails = sys.executable, 0
     while True:
+        began = time.time()
         code = subprocess.call([exe, os.path.abspath(__file__), *args], creationflags=NOWIN)
         if code in (0, 4):  # 0 = terminated by you, 4 = already running
             break
-        log(f"restarting after exit code {code}")
-        time.sleep(5)
+        # A crash soon after starting, again and again (a model that won't load): wait longer each time, up to 5 minutes,
+        # so a broken start doesn't load the models over and over. One that ran a while restarts in 5 s, as before.
+        quick_fails = quick_fails + 1 if time.time() - began < 180 else 0
+        wait = min(300, 5 * 3 ** max(0, quick_fails - 1))
+        log(f"restarting after exit code {code}" + (f" (in {wait} s)" if wait > 5 else ""))
+        time.sleep(wait)
 
 
 def main():
@@ -1453,6 +2179,7 @@ def main():
     except OSError:
         sys.exit(4)
     log("starting")
+    install_crash_log()
     Pluto(delay=a.delay).run()
     sys.exit(0)
 

@@ -14,6 +14,15 @@ Say "Hey Pluto", then talk to it like a person:
   - build your ideas: "build me a website that tracks my water intake" - it designs it, writes the code
     in Documents\Pluto Projects, tests it, opens it, and publishes it only if you ask and say yes
   - remembers what you ask it to ("remember that my sister's name is Anu"), never passwords or numbers
+  - timers, alarms and reminders: "set a timer for 10 minutes", "remind me at 6 to call Mom",
+    "wake me up at 7", "how much time is left?", "cancel the timer", "snooze". They ring with a chime,
+    a voice and a Windows notification, and still ring after a restart (keep the laptop awake for them)
+  - quick built-in jobs, done in seconds:
+      Gmail: "read my latest mails", "any new emails?", "delete all the Zomato mails", "archive the Swiggy mails"
+      WhatsApp (the Windows app): "send hi to Mom on WhatsApp", "open the STME group in WhatsApp"
+      Chrome: "close all tabs", "switch to the YouTube tab"; volume, brightness, Wi-Fi, windows
+  - not sure what to say? Ask "what can you do?"
+  - a conversation ends by itself after 30 s of quiet, and talk nearby (a film, the TV, other people) is ignored
 
 It works offline with an AI model picked for your PC. With a free Google AI Studio key it is faster
 and smarter whenever you are online, and it can do tasks on websites and on your screen.
@@ -21,7 +30,9 @@ and smarter whenever you are online, and it can do tasks on websites and on your
 Safety built in:
   - it never uses the microphone while another app (a call or a meeting) is using it
   - it never types passwords, one-time codes, card numbers or ID numbers
-  - it asks you first before paying, buying, deleting, subscribing or messaging anyone
+  - it always asks you first before paying or buying anything
+  - it deletes, unsubscribes or sends a message only when you asked for that; anything you didn't ask for
+    needs your clear "yes" first (a WhatsApp message is checked: the right chat, the words typed, then sent)
   - a command that changes anything on your PC is shown to you and needs your "yes";
     it never touches security settings, passwords, browser logins or downloads code
 
@@ -38,7 +49,8 @@ Setup checks your RAM, graphics card and free disk space, then downloads the bes
    12 GB RAM, or 8 GB RAM with a 4 GB graphics card .... qwen3.5:4b    3.4 GB
    8 GB RAM ............................................ qwen3.5:2b    2.7 GB
    less ................................................ qwen3.5:0.8b  1.4 GB
-If the disk is too full it picks a smaller one. You can change it later in Pluto Control > Settings.
+If the disk is too full it picks a smaller one. You can change it later in Pluto Control > Settings: the new
+one downloads in the background, and Pluto switches to it when it's ready.
 
 It installs what is missing with winget (all free): Python 3.12, ffmpeg and Ollama.
 Pluto itself goes into %LOCALAPPDATA%\Pluto. It adds "Pluto" and "Pluto Control" to your Desktop.
@@ -67,7 +79,7 @@ Optional - let Pluto use YOUR Chrome (with your logins) for web tasks:
   1. Open chrome://extensions and switch on "Developer mode" (top right).
   2. Click "Load unpacked" and choose  %LOCALAPPDATA%\Pluto\app\pluto-bridge-extension
   Pluto then opens its own tabs in your Chrome and never touches your other tabs.
-  Without it, Pluto uses a separate Chrome window where you sign in once.
+  Without it, Pluto uses a separate Chrome window where you sign in once (Microsoft Edge if Chrome isn't installed).
 
 Optional - tell Pluto about yourself: edit %LOCALAPPDATA%\Pluto\app\me.md
 
@@ -80,6 +92,20 @@ PRIVACY
   - Pluto Control only works on this PC (127.0.0.1) and needs a secret token, so websites can't use it.
   - Chat history stays on your PC (%LOCALAPPDATA%\Pluto\app\history). Turn it off or clear it in
     Pluto Control > Settings / History.
+  - Pluto's log (what it heard and did, for fixing problems) is kept 7 days; change it in Settings.
+
+
+HELP
+----
+  Not hearing you? Pluto Control > Settings > Mic check shows the mic level and what Pluto heard,
+  and lets you pick which microphone to use (Pluto picks the best one by itself unless you do).
+  No microphone, or it's off? Pluto tells you, and you can still type to it in Pluto Control. Check
+  Windows Settings > Privacy & security > Microphone > "Let desktop apps access your microphone".
+  Answers say "Google refused your Gemini key"? Make a new key at https://aistudio.google.com/apikey
+  and paste it in Pluto Control > Settings.
+  Something not working? Pluto Control > Settings > Report a problem saves a report on your PC with
+  private details taken out (nothing is sent). Read it, then attach it to a new issue at
+  https://github.com/vedanth-raj/Pluto/issues if you want help.
 
 
 UNINSTALL

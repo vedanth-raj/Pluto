@@ -12,8 +12,9 @@ Set-Location $env:TEMP
 
 if (-not (Test-Path (Join-Path $App "assistant.py"))) { Write-Host "This does not look like a Pluto install folder: $App" -ForegroundColor Red; exit 1 }
 Write-Host ""
-Write-Host "This removes Pluto and everything in $InstallDir" -ForegroundColor Yellow
-Write-Host "(your Pluto settings, Gemini key file, voice and speech models). It cannot be undone."
+Write-Host "This removes Pluto from $InstallDir" -ForegroundColor Yellow
+Write-Host "(your Pluto settings, chat history, what Pluto remembers about you, Gemini key file, voice and speech"
+Write-Host "models). Other files in that folder are left alone. It cannot be undone."
 if (-not $Yes) {
     $a = Read-Host "Remove Pluto? (y/N)"
     if (-not ($a -and $a.Trim().ToLower().StartsWith("y"))) { Write-Host "Nothing was removed."; exit 0 }
@@ -50,8 +51,16 @@ if ($model -and (Test-Path $ollama)) {
     }
 }
 
-# 4. The folder
-Remove-Item $InstallDir -Recurse -Force
+# 4. Pluto's own parts only (what setup made), then the folder if nothing else is in it. Setup can install into any
+#    folder (-InstallDir): removing the whole folder could have taken other files with it.
+foreach ($part in "app", "venv", "models\kokoro", "install.json") {
+    $p = Join-Path $InstallDir $part
+    if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Recurse -Force }
+}
+$models = Join-Path $InstallDir "models"
+if ((Test-Path -LiteralPath $models) -and -not (Get-ChildItem -LiteralPath $models -Force)) { Remove-Item -LiteralPath $models -Force }
+if (-not (Get-ChildItem -LiteralPath $InstallDir -Force)) { Remove-Item -LiteralPath $InstallDir -Force }
+else { Write-Host "Other files in $InstallDir were left where they are." }
 Write-Host ""
 Write-Host "Pluto was removed." -ForegroundColor Green
 Write-Host "Python, ffmpeg and Ollama were left installed. Remove them in Settings > Apps if nothing else needs them."

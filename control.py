@@ -19,8 +19,10 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-PORT = 47830
+PORT = 47830  # the usual one; if Windows has it reserved (Hyper-V, WSL and Docker reserve blocks) or another app has
+PORTS = range(PORT, PORT + 10)  # it, the next free one is used, and saved in PORT_FILE so the shortcut finds it
 TOKEN_FILE = os.path.join(HERE, "cache", "control_token.txt")
+PORT_FILE = os.path.join(HERE, "cache", "control_port.txt")
 NOWIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 MODELS = ["qwen3.5:0.8b", "qwen3.5:2b", "qwen3.5:4b", "qwen3.5:9b"]
 
@@ -44,10 +46,13 @@ def set_startup(on):
             os.remove(startup_link())
         return
     py = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
-    ps = (f"$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{startup_link()}');$s.TargetPath='{py}';"
-          f"$s.Arguments='\"{os.path.join(HERE, 'assistant.py')}\" --supervise --delay 20';$s.WorkingDirectory='{HERE}';"
-          f"$s.IconLocation='{os.path.join(HERE, 'pluto.ico')},0';$s.Save()")
-    subprocess.run(["powershell", "-NoProfile", "-Command", ps], creationflags=NOWIN)
+    # The paths go in environment variables: a Windows user name like O'Brien would end a '...' string in the command
+    env = dict(os.environ, PLUTO_LNK=startup_link(), PLUTO_PY=py, PLUTO_HERE=HERE,
+               PLUTO_ARGS=f'"{os.path.join(HERE, "assistant.py")}" --supervise --delay 20',
+               PLUTO_ICON=os.path.join(HERE, "pluto.ico") + ",0")
+    ps = ("$s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:PLUTO_LNK);$s.TargetPath=$env:PLUTO_PY;"
+          "$s.Arguments=$env:PLUTO_ARGS;$s.WorkingDirectory=$env:PLUTO_HERE;$s.IconLocation=$env:PLUTO_ICON;$s.Save()")
+    subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps], env=env, creationflags=NOWIN)
 
 
 def status(p):
@@ -60,6 +65,8 @@ def status(p):
         state = "Starting up..."
     elif p.paused_for:
         state = f"Paused: {p.paused_for} is using the mic"
+    elif not getattr(p, "device", None):
+        state = "No microphone found: type to Pluto below"
     elif (getattr(p, "mouth", None) and p.mouth.playing) or (p.speaking_until > now and p.speaking_until - now < 50):
         state = "Speaking (talk over me to interrupt)" if getattr(p, "gate", None) else "Speaking"
     elif busy:
@@ -70,14 +77,20 @@ def status(p):
         state = "Waiting for \"Hey Pluto\""
     s = A.settings()
     return {"state": state, "mode": s.get("mode", "auto"), "online": bool(A.gemini_available() and A.is_online()),
-            "gemini": A.gemini_available(), "chrome": bool(agent.BRIDGE and agent.BRIDGE.connected()), "task": bool(busy),
+            "gemini": A.gemini_available(), "key_refused": A.key_refused(), "chrome": bool(agent.BRIDGE and agent.BRIDGE.connected()), "task": bool(busy),
             "hotkey": getattr(p, "hotkey", ""), "mic": getattr(p, "device", ""), "user_name": A.user_name(),
             "offline_model": A.brain_model(), "models": MODELS, "startup": os.path.exists(startup_link()),
-            "brain": A._online.get("model", ""), "save_history": s.get("save_history", True),
+            "brain": A._online.get("model", ""), "save_history": s.get("save_history", True), "convo_quiet": A.convo_quiet(), "log_days": A.log_days(),
             "theme": s.get("theme", "system"), "version": version(),
             "task_text": getattr(busy, "task_text", "")[:140] if busy else "",
             "doing": (busy.report().get("doing_now", "") if busy and hasattr(busy, "report") else "")[:140],
-            "ears": getattr(getattr(p, "ears", None), "device", "")}
+            "ears": getattr(getattr(p, "ears", None), "device", ""),
+            "pull": {"model": PULL["model"], "pct": int(100 * PULL["done"] / PULL["total"]) if PULL["total"] else 0}
+            if PULL["busy"] else None,  # a new offline brain downloading
+            "timers": [{"kind": x["kind"], "label": x.get("text", "")[:30] if x["kind"] == "timer" else "", "due": x["due"]}
+                       for x in p.timers.pending()[:5]] if getattr(p, "timers", None) else [],
+            "wakes": getattr(p, "stats", {}).get("wakes", 0),  # the getting-started guide: "Hey Pluto" has worked
+            "ext_dir": os.path.join(HERE, "pluto-bridge-extension")}  # where Chrome loads the Pluto Bridge extension from
 
 
 RELEASES = "https://api.github.com/repos/vedanth-raj/Pluto/releases/latest"
@@ -114,7 +127,8 @@ def check_update(force=False):
             info["update"] = cur != "dev" and _vt(tag) > _vt(cur)
     except (OSError, ValueError):
         info["error"] = "Couldn't check right now."
-    _update.update(t=time.time(), info=info)
+    # an answer is kept for 6 hours; a failed check (no internet yet) only for 10 minutes
+    _update.update(t=time.time() - (6 * 3600 - 600 if "error" in info else 0), info=info)
     return info
 
 
@@ -128,6 +142,64 @@ def check_key(key):
         return False if e.code in (400, 401, 403) else None
     except OSError:
         return None
+
+
+SIZES = {"qwen3.5:0.8b": "1.4 GB", "qwen3.5:2b": "2.7 GB", "qwen3.5:4b": "3.4 GB", "qwen3.5:9b": "6.6 GB"}
+PULL = {"model": "", "done": 0, "total": 0, "error": "", "busy": False}  # an offline brain being downloaded
+
+
+def have_model(m):
+    """Is this offline brain downloaded in Ollama? True / False, or None if Ollama isn't running (can't tell)."""
+    import assistant as A
+    try:
+        with urllib.request.urlopen(A.OLLAMA + "/api/tags", timeout=2) as r:
+            names = {x.get("name", "") for x in json.load(r).get("models", [])}
+        return m in names or m + ":latest" in names
+    except (OSError, ValueError):
+        return None
+
+
+def start_pull(p, m):
+    """A new offline brain picked in Settings that isn't on this PC yet: download it in the background, then switch to
+    it. The one in use keeps answering meanwhile. Returns what Settings shows."""
+    import assistant as A
+    if PULL["busy"]:
+        return f"Already downloading {PULL['model']}. Pick another when it's done."
+    PULL.update(model=m, done=0, total=0, error="", busy=True)
+    threading.Thread(target=_pull, args=(p, m), daemon=True).start()
+    return f"Downloading {m} ({SIZES.get(m, 'a few GB')}) in the background. {A.brain_model()} answers until it's ready."
+
+
+def _pull(p, m):
+    import assistant as A
+    try:
+        if not A.ensure_ollama():
+            raise OSError("Ollama isn't installed or didn't start")
+        req = urllib.request.Request(A.OLLAMA + "/api/pull", data=json.dumps({"model": m, "stream": True}).encode(),
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=120) as r:
+            for line in r:
+                st = json.loads(line or b"{}")
+                if st.get("error"):
+                    raise OSError(st["error"])
+                if st.get("total"):
+                    PULL.update(done=st.get("completed", 0), total=st["total"])
+                if st.get("status") == "success":
+                    break
+            else:
+                raise OSError("the download stopped before it finished")
+        s = A.settings()
+        s["offline_model"] = m
+        A.save_settings(s)
+        A.log("offline brain: downloaded, now using", m)
+        p.event("pluto", f"Your new offline brain ({m}) is downloaded and in use.")
+        A.warm_offline_brain()
+    except Exception as e:
+        PULL["error"] = str(e)[:120]
+        A.log("offline brain: download failed", m, repr(e)[:120])
+        p.event("pluto", f"I couldn't download the offline brain {m} ({str(e)[:100]}). {A.brain_model()} still answers.")
+    finally:
+        PULL["busy"] = False
 
 
 def load_memory(c):
@@ -145,8 +217,9 @@ def make_handler(p, tok):
         def log_message(self, *a):
             pass
 
-        def _ok_host(self):
-            return self.headers.get("Host", "") in (f"127.0.0.1:{PORT}", f"localhost:{PORT}")
+        def _ok_host(self):  # only pages served by this panel itself (another site's page can't call it)
+            port = self.server.server_address[1]
+            return self.headers.get("Host", "") in (f"127.0.0.1:{port}", f"localhost:{port}")
 
         def _send(self, code, body, ctype="application/json"):
             data = body if isinstance(body, bytes) else json.dumps(body).encode()
@@ -163,6 +236,8 @@ def make_handler(p, tok):
             q = urllib.parse.parse_qs(u.query)
             if not self._ok_host():
                 return self._send(403, {"error": "bad host"})
+            if u.path == "/api/hello":  # "is this Pluto?" for the shortcut (says nothing else, no token needed)
+                return self._send(200, {"app": "pluto"})
             if u.path == "/":
                 if not secrets.compare_digest(q.get("t", [""])[0], tok):
                     return self._send(403, b"Open Pluto Control from its desktop shortcut.", "text/plain")
@@ -179,6 +254,15 @@ def make_handler(p, tok):
                     n = 0
                 sid, msgs = p.history.current(n)
                 return self._send(200, {"status": status(p), "sid": sid, "from": n, "messages": msgs})
+            if u.path == "/api/mic":  # the mic check: sound level now, and what Pluto heard lately (memory only)
+                return self._send(200, p.mic_report())
+            if u.path == "/api/mics":  # the mic check's list: every microphone, the one you picked ('' = automatic)
+                try:
+                    names = p.voice.list_mics() if getattr(p, "voice", None) else []
+                except (OSError, RuntimeError):
+                    names = []
+                return self._send(200, {"mics": names, "choice": A.settings().get("mic", ""),
+                                        "using": getattr(p, "device", "") or ""})
             if u.path == "/api/update":
                 return self._send(200, check_update(force=q.get("force", [""])[0] == "1"))
             if u.path == "/api/sessions":
@@ -226,11 +310,19 @@ def make_handler(p, tok):
                 s = A.settings()
                 if str(body.get("user_name", "")).strip():
                     s["user_name"] = str(body["user_name"]).strip()[:40]
-                if body.get("offline_model") in MODELS:
-                    s["offline_model"] = body["offline_model"]
+                note, warm, m = "", False, body.get("offline_model")
+                if m in MODELS:
+                    have = have_model(m)
+                    if m != A.brain_model() and have:  # a different one that's already on this PC: used at once
+                        s["offline_model"], warm = m, True
+                    elif (m != A.brain_model() and not have) or have is False:  # (also the one in use, if it's missing)
+                        note = start_pull(p, m)  # downloaded first, then used; until then the old one answers
                 if "save_history" in body:
                     s["save_history"] = bool(body["save_history"])
-                note = ""
+                if str(body.get("convo_quiet", "")).isdigit() and int(body["convo_quiet"]) in A.QUIET_CHOICES:
+                    s["convo_quiet"] = int(body["convo_quiet"])  # seconds of quiet before a conversation ends; 0 = never
+                if str(body.get("log_days", "")).isdigit() and int(body["log_days"]) in A.LOG_CHOICES:
+                    s["log_days"] = int(body["log_days"])  # days Pluto's log keeps what it heard and did
                 key = str(body.get("gemini_key", "")).strip()
                 if key:  # saved only on this PC (gemini_key.txt, never sent back to the page)
                     if not re.fullmatch(r"[A-Za-z0-9._\-]{20,200}", key):
@@ -240,15 +332,28 @@ def make_handler(p, tok):
                         return self._send(400, {"error": "That key didn't work. Copy it again from aistudio.google.com/apikey."})
                     with open(A.KEY_FILE, "w", encoding="utf-8") as f:
                         f.write(key)
-                    note = "Connected." if works else "Saved. I'll check it when you're online."
+                    note = " ".join(x for x in ("Connected." if works else "Saved. I'll check it when you're online.", note) if x)
                 if body.get("theme") in ("system", "light", "dark"):
                     s["theme"] = body["theme"]
                 A.save_settings(s)
+                if warm:  # the new offline brain loads now, so its first answer is quick
+                    threading.Thread(target=A.warm_offline_brain, daemon=True).start()
                 if hasattr(p, "ui"):
                     p.ui.light = A.theme_is_light()  # the "Ask Pluto" bar follows the new theme at once
                 if "startup" in body and bool(body["startup"]) != os.path.exists(startup_link()):
                     set_startup(bool(body["startup"]))
                 return self._send(200, {"ok": True, "note": note, "status": status(p)})
+            if path == "/api/mic":  # a mic picked in the mic check ('' = let Pluto choose the best one)
+                name = str(body.get("device", "") or "")
+                if not getattr(p, "voice", None):
+                    return self._send(409, {"error": "Pluto is still starting. Try again in a moment."})
+                try:
+                    names = p.voice.list_mics()
+                except (OSError, RuntimeError):
+                    names = []
+                if name and name not in names:
+                    return self._send(400, {"error": "That microphone isn't connected now."})
+                return self._send(200, {"ok": True, "using": p.use_mic(name) or ""})
             if path == "/api/session":  # History: continue, delete, or start a new chat
                 a, sid = body.get("action"), str(body.get("id", ""))
                 if a == "continue":
@@ -264,6 +369,17 @@ def make_handler(p, tok):
                     A.HISTORY.clear()
                     return self._send(200, {"ok": True})
                 return self._send(400, {"error": "unknown action"})
+            if path == "/api/report":  # Report a problem: a private-details-removed file you read first (nothing is sent)
+                import report
+                try:
+                    where = report.save(status(p), A.settings(), str(body.get("note", ""))[:1500], version())
+                except OSError as e:
+                    return self._send(500, {"error": f"Couldn't save the report: {e.strerror or e}"})
+                try:  # show it: File Explorer with the report selected
+                    subprocess.Popen(["explorer", "/select,", where], creationflags=NOWIN)
+                except OSError:
+                    pass
+                return self._send(200, {"ok": True, "path": where, "issues": report.ISSUES})
             if path == "/api/history" and body.get("action") == "clear":
                 p.history.clear()
                 A.HISTORY.clear()
@@ -274,24 +390,46 @@ def make_handler(p, tok):
 
 def start(p):
     """Called by Pluto once it is ready. Returns the panel URL (with the token), or None if the port is taken."""
+    import assistant as A
     tok = token()
-    try:
-        srv = ThreadingHTTPServer(("127.0.0.1", PORT), make_handler(p, tok))
-    except OSError:
+    for port in PORTS:
+        try:
+            srv = ThreadingHTTPServer(("127.0.0.1", port), make_handler(p, tok))
+            break
+        except OSError:  # reserved by Windows, or another app has it
+            continue
+    else:
+        A.log("Pluto Control couldn't start: no free port", f"{PORTS[0]}-{PORTS[-1]}")
         return None
+    if port != PORT:
+        A.log("Pluto Control is on another port", port)
+    try:
+        with open(PORT_FILE, "w", encoding="utf-8") as f:
+            f.write(str(port))
+    except OSError:
+        pass
     srv.daemon_threads = True
     threading.Thread(target=srv.serve_forever, daemon=True).start()
-    return f"http://127.0.0.1:{PORT}/?t={tok}"
+    return f"http://127.0.0.1:{port}/?t={tok}"
 
 
-def running():
+def saved_port():
+    """The port Pluto Control last started on (the usual one if it hasn't said)."""
     try:
-        urllib.request.urlopen(f"http://127.0.0.1:{PORT}/", timeout=1)
-    except urllib.error.HTTPError:
-        return True  # 403 without the token: the panel server is there
-    except OSError:
+        with open(PORT_FILE, encoding="utf-8") as f:
+            port = int(f.read().strip())
+        return port if port in PORTS else PORT
+    except (OSError, ValueError):
+        return PORT
+
+
+def running(port=None):
+    """Is Pluto Control answering there? (Pluto itself, not just any app on that port.)"""
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port or saved_port()}/api/hello", timeout=1) as r:
+            return json.loads(r.read() or b"{}").get("app") == "pluto"
+    except (OSError, ValueError):
         return False
-    return True
 
 
 def open_panel():
@@ -300,10 +438,10 @@ def open_panel():
         py = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
         subprocess.Popen([py, os.path.join(HERE, "assistant.py"), "--supervise"], cwd=HERE, creationflags=NOWIN)
         for _ in range(120):
-            if running():
+            if running():  # (reads the saved port again each time: Pluto saves it once the panel is up)
                 break
             time.sleep(1)
-    url = f"http://127.0.0.1:{PORT}/?t={token()}"
+    url = f"http://127.0.0.1:{saved_port()}/?t={token()}"
     for exe in (r"C:\Program Files\Google\Chrome\Application\chrome.exe",
                 os.path.join(os.environ.get("LOCALAPPDATA", ""), r"Google\Chrome\Application\chrome.exe"),
                 r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",

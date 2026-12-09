@@ -17,7 +17,8 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 DIR = os.path.join(HERE, "history")
 IDLE = 15 * 60
-ID = re.compile(r"^\d{8}-\d{6}(?:-\d{1,3})?$")  # only names Pluto made itself (no paths)
+LONGEST = 500  # messages in one conversation; then a new one starts (each message rewrites the whole file)
+ID =re.compile(r"^\d{8}-\d{6}(?:-\d{1,3})?$")  # only names Pluto made itself (no paths)
 
 
 class Sessions:
@@ -65,7 +66,8 @@ class Sessions:
         now = time.time()
         with self.lock:
             c = self.cur
-            new = c is None or now - c["last"] > IDLE or (c.get("ended") and who == "you")
+            new = c is None or now - c["last"] > IDLE or (c.get("ended") and who == "you") or \
+                (who == "you" and len(c["messages"]) >= LONGEST)
             if new:
                 c = self.cur = self._fresh(now)
             c["messages"].append({"t": round(now, 1), "who": who, "text": str(text)[:4000], "via": via})
@@ -120,7 +122,16 @@ class Sessions:
         """Newest first: [{id, title, started, last, count, live}]. query searches every message."""
         q, out = str(query or "").lower().strip()[:100], []
         live = self.current_id()
-        for path in glob.glob(os.path.join(self.dir, "*.json")):
+
+        def changed(path):
+            try:
+                return os.path.getmtime(path)
+            except OSError:
+                return 0.0
+        # newest saved first, so without a search only the newest `limit` files are read (months of chats stay quick)
+        for path in sorted(glob.glob(os.path.join(self.dir, "*.json")), key=changed, reverse=True):
+            if not q and len(out) >= limit:
+                break
             c = self._load(os.path.basename(path)[:-5])
             if not c:
                 continue

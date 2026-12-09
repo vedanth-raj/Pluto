@@ -13,6 +13,7 @@ Hard safety rules (in code, not just in the prompt):
 import collections
 import json
 import os
+import queue
 import re
 import threading
 import time
@@ -22,8 +23,13 @@ import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 # Lite first: it has a higher free-tier rate limit (3-flash-preview hit 429 within a few steps on this key).
-MODELS = ["gemini-3.5-flash-lite", "gemini-3-flash-preview", "gemini-flash-lite-latest", "gemini-3.1-flash-lite-preview"]
+# 3.1-flash-lite answered a step in 2-5 s on 8 Dec (3.5-flash-lite 6-11 s) but is often "high demand" (503): it's second,
+# so a slow first answer gets raced against it.
+MODELS = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite-preview", "gemini-3-flash-preview", "gemini-flash-lite-latest"]
 MAX_STEPS, MAX_WAIT_MIN = 45, 25
+PLAN_WAIT = 2.5  # seconds the first step waits for a longer job's plan (it's made at the same time as the first look)
+HEDGE_S = 3.5  # a step's model hasn't answered in this long: the next model is asked too, and the first answer is used
+SMART_HEDGE_S = 6.0  # the same for a thinking model (after a mistake); was 15 s, and on a busy day steps took 17 s
 BRIDGE = None  # set by Pluto: bridge.Bridge() connected to the Pluto Bridge extension in your own Chrome
 
 SENSITIVE = re.compile(r"pass ?(word|code)|\bpin\b|\botp\b|one[- ]time|verification code|captcha|cvv|cvc|card (number|no)|"
@@ -35,8 +41,38 @@ IF_REQUESTED = re.compile(r"\b(send|submit|post|publish|share|reply|generate|cre
 PEOPLE_SITES = re.compile(r"whatsapp|telegram|mail\.google|outlook|linkedin|instagram|facebook|messenger|x\.com|twitter|"
                           r"discord|slack|teams\.microsoft", re.I)
 AI_CHAT_SITES = re.compile(r"chatgpt\.com|chat\.openai|gemini\.google|claude\.ai|perplexity\.ai|copilot\.microsoft|aistudio\.google", re.I)
-SEARCHY = re.compile(r"\b(search|find|filter|look ?up|chat list|new chat|start a new chat|contact)\b", re.I)
-YES = re.compile(r"\b(yes|yeah|yep|yup|sure|ok|okay|go ahead|do it|confirm|please do|haan)\b", re.I)
+SEARCHY = re.compile(r"\b(search|find|filter|look ?up|chat list|new chat|start a new chat|contact)\b|\bq\b", re.I)
+MAIL_SITES = re.compile(r"mail\.google|outlook\.(live|office)|mail\.yahoo", re.I)
+# Money is never done without a spoken yes, even when the task asks for it
+MONEY = re.compile(r"\b(pay|payment|buy|purchase|order|checkout|transfer|withdraw|donate|subscribe|upgrade|book now|"
+                   r"confirm payment|place order)\b", re.I)
+# The task itself asks to send a message ("send hi to mom", "reply to Rahul", "tell Anu I'm late")
+TASK_SENDS = re.compile(r"\b(send|message|reply|text|tell|forward|post|dm|wish|say \w+ to|ask (him|her|them))\b", re.I)
+# Text that is clearly a search, not a message: mail search operators, or "a OR b"
+SEARCH_QUERY = re.compile(r"\b(newer_than|older_than|from|to|subject|has|in|is|label|after|before|filename|category):\S|"
+                          r"\s(OR|AND)\s")  # case matters: Gmail's OR is capitals, "or" in a message is just a word
+# "delete all the Zomato emails": deleting is what you asked for, so the Delete button doesn't ask again
+ASKED_WORDS = {"delete": r"delet|remov|trash|bin|clear|clean|erase|get rid", "remove": r"delet|remov|trash|clear|erase|get rid",
+               "erase": r"delet|remov|erase|clear|wipe", "unsubscribe": r"unsubscri"}
+
+
+def asked_for(action, task):
+    """Did the task itself ask for this risky action (delete, remove, erase, unsubscribe)? Money never counts."""
+    words = ASKED_WORDS.get(action.lower())
+    return bool(words and re.search(words, task, re.I))
+YES = re.compile(r"^(?:(?:oh|uh|um|well|so|hey|pluto|i said|i mean)\W+)*(?:yes|yeah|yah|ya|yep|yup|sure|ok|okay|alright|"
+                 r"all right|fine|correct|right|that's right|absolutely|definitely|of course|go ahead|go for it|do it|send it|"
+                 r"confirm|please do|please|haan|haan ji|ji haan)\b", re.I)
+NOT_YES = re.compile(r"\b(no|not|nope|nah|don'?t|do not|never|stop|wait|cancel|hold on|but|later)\b", re.I)
+
+
+def clear_yes(answer):
+    """A spoken yes Pluto can act on: short and plainly yes ('Yes.', 'Yeah, send it.', 'Okay, go ahead.').
+    8 Dec night: a film playing nearby said 'Yeah, I'm going to go home, Amanda...' while Pluto waited for an answer,
+    and that counted as yes. Now an answer longer than six words, or with no / wait / but in it, is not a yes."""
+    a = (answer or "").strip()
+    words = re.findall(r"[\w']+", a)
+    return 0 < len(words) <= 6 and bool(YES.match(a)) and not NOT_YES.search(a)
 
 RULES = """You are Pluto's browser agent. You complete the user's task on their laptop by choosing ONE action per turn.
 You see: the page URL, title, visible text, a numbered list of interactive elements, and a screenshot.
@@ -123,7 +159,8 @@ def loose_sig(name, args):
             return round(float(v) / 40)
         except (TypeError, ValueError):
             return None
-    what = next((str(args[k]) for k in ("target", "eid", "url", "name", "keys", "key", "text", "command", "option")
+    # 'id' too: the browser's clicks name only an element id, and without it 'select all' and 'delete' looked alike
+    what = next((str(args[k]) for k in ("target", "eid", "id", "url", "name", "keys", "key", "text", "command", "option")
                  if args.get(k) not in (None, "")), "")
     return name, " ".join(what.lower().split())[:60], num(args.get("x")), num(args.get("y"))
 
@@ -159,6 +196,9 @@ def shorten(part, limit=600):
 _COOL = {}  # model -> time it may be tried again (busy, 503, or the free tier's per-minute limit was hit)
 
 
+RETIRED = 24 * 3600  # Google answers 404 for a model it has retired (previews come and go): skip it for a day
+
+
 def cool(model, secs):
     _COOL[model] = time.time() + secs
 
@@ -174,8 +214,57 @@ def soonest(order):
     return min(_COOL.get(m, 0) for m in order)
 
 
+def race(models, send, hedge, failed=lambda model, err: None, log=lambda *a: None):
+    """Ask the first model (send(model) -> answer, or raises); if it hasn't answered within `hedge` seconds, or it
+    failed, ask the next one as well, and use whichever answers first. Google's free models answer in 2 s one minute
+    and 15 s the next: this keeps Pluto near the fast end. Two requests at most at a time; failed(model, err) is told
+    about each failure (it may raise to stop). Returns the first answer, or None if every model failed."""
+    answers, pending, i, last = queue.Queue(), 0, 0, 0.0
+
+    def ask(model):
+        try:
+            answers.put((model, send(model), None))
+        except Exception as e:
+            answers.put((model, None, e))
+
+    while i < len(models) or pending:
+        if i < len(models) and (pending == 0 or (pending < 2 and time.time() - last >= hedge)):
+            if pending:
+                log(f"no answer in {hedge:.1f}s: asking {models[i]} too")
+            threading.Thread(target=ask, args=(models[i],), daemon=True).start()
+            i, pending, last = i + 1, pending + 1, time.time()
+            continue
+        can_hedge = i < len(models) and pending < 2
+        try:
+            model, answer, err = answers.get(timeout=max(0.05, last + hedge - time.time()) if can_hedge else 45)
+        except queue.Empty:
+            continue
+        pending -= 1
+        if err is None and answer is not None:
+            return answer
+        failed(model, err)
+    return None
+
+
 class Offline(RuntimeError):
     """The internet is down (Google can't be reached): the offline helper carries on, or Pluto says so at once."""
+
+
+class Busy(Offline):
+    """Every Gemini model has been busy (or at its free limit) for a while: the offline helper carries on."""
+
+
+class KeyRefused(Offline):
+    """Google refused the Gemini key (wrong, deleted or blocked): the offline helper carries on, and Pluto says why."""
+
+
+ON_KEY_REFUSED = lambda key: None  # noqa: E731  (Pluto plugs in 'this key was refused': it answers offline until it's changed)
+KEY_REFUSED_MSG = ("[calm] Google refused your Gemini key, so I'm using my offline brain. You can paste a new key in Pluto "
+                   "Control, Settings.")
+
+
+BUSY_MSG = "[calm] Google's AI is busy right now, so this may take a little longer."
+BUSY_HANDOVER_S = 25  # every model busy this long: the offline helper carries on (8 Dec: 202 busy/limit errors in a day)
 
 
 ON_OFFLINE = lambda: None  # noqa: E731  (Pluto plugs in 'mark me offline', so its next answer skips the internet at once)
@@ -211,7 +300,7 @@ def think_text(prompt, log=lambda *a: None, max_tokens=1200, smart=True):
                     return text
         except urllib.error.HTTPError as e:
             log("agent think", model, e.code)
-            cool(model, 60 if e.code == 429 else 20)
+            cool(model, RETIRED if e.code == 404 else 60 if e.code == 429 else 20)
         except (OSError, KeyError, ValueError) as e:
             log("agent think", model, repr(e)[:60])
             if isinstance(e, OSError) and net_down():
@@ -230,6 +319,22 @@ def launch_chrome():
             subprocess.Popen([exe, "--new-window", "about:blank"])
             return True
     return False
+
+
+def open_tab_in_chrome(url="about:blank", cancel=None):
+    """A new tab in your Chrome (Pluto Bridge). Chrome can be running with no window open (closed with the X, still in
+    the background): the bridge then says 'No current window', so a Chrome window is opened and it tries again for up
+    to ~6 s (the log showed one quick retry wasn't always enough, and opening a website had none)."""
+    for attempt in range(5):
+        try:
+            return BRIDGE.open_tab(url)
+        except RuntimeError as e:
+            if attempt == 4 or "window" not in str(e).lower():
+                raise
+            if attempt == 0:
+                launch_chrome()
+            if (cancel.wait(1.5) if cancel is not None else time.sleep(1.5)):
+                raise RuntimeError("stopped") from e
 
 PAGE_JS = r"""
 (() => {
@@ -342,6 +447,19 @@ class Agent:
         """Can the agent act now? The browser works in Chrome directly; the desktop agents wait while the laptop is locked."""
         return True
 
+    def _fast(self, task, steps):
+        """A common job done directly, without asking Gemini at every step (seconds, not minutes): for the browser, Gmail's
+        'delete / archive / mark as read all the X mails'. Returns what to say when it's done, or None: then the
+        step-by-step way does it, told what was already done (steps)."""
+        import fastjobs
+        if self.kind != "browser":
+            return None
+        job = fastjobs.mail_job(task)
+        if job:
+            return fastjobs.gmail_bulk(self, job[0], job[1], steps, task)
+        read = fastjobs.read_job(task)
+        return fastjobs.gmail_read(self, read, steps) if read else None
+
     def _not_ready(self):
         """After _ready() said no: stopped by you (you're told), or the laptop stayed locked (hand back why)."""
         if self.cancel.is_set():
@@ -364,13 +482,7 @@ class Agent:
                 if BRIDGE.connected() or self.cancel.wait(0.5):
                     break
         if BRIDGE is not None and BRIDGE.connected():  # YOUR Chrome, with your logins (Pluto Bridge extension)
-            try:
-                self.page = BRIDGE.open_tab()
-            except RuntimeError as e:  # e.g. "No current window": Chrome runs in the background with no window
-                self.log("agent: opening a tab failed, opening a Chrome window", str(e)[:80])
-                launch_chrome()
-                self.cancel.wait(3)
-                self.page = BRIDGE.open_tab()
+            self.page = open_tab_in_chrome(cancel=self.cancel)  # Chrome with no window open: opens one, tries again
             self.log("agent: working in your Chrome (new tab)")
             try:  # in front of you, so you can watch it work (not hidden behind other windows)
                 import desktop
@@ -425,15 +537,23 @@ class Agent:
         self.page.call("Input.dispatchKeyEvent", type="keyUp", key=key, windowsVirtualKeyCode=codes[key])
 
     # ---- safety ----
-    def _allowed(self, label, url, task, typing_enter=False):
-        """True, or ask the user by voice when the action is risky."""
+    def _allowed(self, label, url, task, typing_enter=False, field=""):
+        """True, or ask the user by voice when the action is risky and isn't what they asked for. Money always asks;
+        sending, deleting or unsubscribing that the task itself asks for doesn't ask again (your command is the yes).
+        field: everything known about the box Enter goes to (label, name, type), to tell a search box from a message box."""
         label = label or ""
-        m = ALWAYS_ASK.search(label)
+        m = MONEY.search(label)
         if m:
             return self._confirm(f"This would {m.group(0).lower()}: '{label[:60]}'. Should I click it?")
-        if typing_enter and SEARCHY.search(label):
+        m = ALWAYS_ASK.search(label)
+        if m and not asked_for(m.group(0), task):
+            return self._confirm(f"This would {m.group(0).lower()}: '{label[:60]}'. Should I click it?")
+        if typing_enter and SEARCHY.search(f"{label} {field}"):
             return True  # Enter in a search box opens results or a chat: it doesn't send anything
-        if PEOPLE_SITES.search(url) and (typing_enter or re.search(r"\b(send|post|reply|share|publish|tweet)\b", label, re.I)):
+        enter_sends = typing_enter and not MAIL_SITES.search(url)  # in Gmail/Outlook only the Send button sends a mail
+        if PEOPLE_SITES.search(url) and (enter_sends or re.search(r"\b(send|post|reply|share|publish|tweet)\b", label, re.I)):
+            if TASK_SENDS.search(task):
+                return True  # you asked for this message to be sent
             return self._confirm(f"This sends a message to a person on {urllib.parse.urlparse(url).netloc}. Should I send it?")
         m = IF_REQUESTED.search(label)
         if m and not AI_CHAT_SITES.search(url) and m.group(0).lower()[:5] not in task.lower():
@@ -443,7 +563,7 @@ class Agent:
     def _confirm(self, question):
         self.log("agent asks", question)
         ans = self.ask(question + " Yes or no?") or ""
-        ok = bool(YES.search(ans)) and not re.search(r"\b(no|don't|dont|stop|wait|cancel)\b", ans, re.I)
+        ok = clear_yes(ans)
         self.log("agent confirm", ans, ok)
         if not ok:
             self.refused = True
@@ -466,7 +586,9 @@ class Agent:
             if name == "type_text":
                 if e["type"] == "password" or SENSITIVE.search(meta):
                     return {"error": "refused: sensitive field (password, OTP, card, ID). Ask the user to fill it."}
-                if a.get("press_enter") and not self._allowed(e["text"], url, task, typing_enter=True):
+                query = " search" if SEARCH_QUERY.search(str(a.get("text", ""))) else ""  # Gmail's 'newer_than:3d (a OR b)'
+                if a.get("press_enter") and not self._allowed(e["text"], url, task, typing_enter=True,
+                                                              field=f"{e['name']} {e['type']}{query}"):
                     return {"error": "the user said NO. Do not try this action again; continue without it or call done."}
             elif not self._allowed(e["text"], url, task):
                 return {"error": "the user said NO. Do not try this action again; continue without it or call done."}
@@ -548,32 +670,50 @@ class Agent:
                 "generationConfig": {"temperature": 0.2}}
         order = (SMART_MODELS + MODELS) if smart else MODELS
         give_up = time.time() + 120  # Google's free limit resets each minute: a long job waits rather than fails
-        told = False
+        told, busy_since = False, None
+        data = json.dumps(body).encode()
+        offline_helper = self.fallback or getattr(self.partner, "fallback", None)
         while time.time() < give_up:
-            for model in ready_models(order):
-                req = urllib.request.Request(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-                                             data=json.dumps(body).encode(),
-                                             headers={"Content-Type": "application/json", "x-goog-api-key": key})
-                try:
-                    with urllib.request.urlopen(req, timeout=30 if model in SMART_MODELS else 20) as r:
-                        return json.load(r)["candidates"][0]["content"]
-                except urllib.error.HTTPError as e:
-                    self.log("agent gemini", model, e.code)
-                    if e.code in (401, 403):
-                        raise RuntimeError("the Gemini key was refused")
-                    cool(model, 60 if e.code == 429 else 20)
-                except (OSError, KeyError, ValueError) as e:
-                    self.log("agent gemini", model, repr(e)[:80])
-                    if isinstance(e, OSError) and net_down():
-                        raise Offline("can't reach Google: the internet is down")  # no waiting: carry on offline
-                    cool(model, 20)
+            content = self._race(ready_models(order), data, key, hedge=SMART_HEDGE_S if smart else HEDGE_S)
+            if content is not None:
+                return content
+            busy_since = busy_since or time.time()
             if not told:
-                self.progress("Still working on it…")
+                self.progress("Google's AI is busy: still working on it…")
                 self.log("agent: every Gemini model is busy or at its free limit; waiting")
                 told = True
+                if not getattr(self, "said_busy", False):  # said once per task, out loud: you know why it's slow
+                    self.said_busy = True
+                    if self.partner is not None:
+                        self.partner.said_busy = True
+                    self.say(BUSY_MSG)
+            if offline_helper is not None and time.time() - busy_since >= BUSY_HANDOVER_S:
+                raise Busy("Google's AI is busy")
             if self.cancel.wait(min(20, max(2, soonest(order) - time.time()))):  # all busy: wait for the first to free up
                 break
         raise RuntimeError("Gemini is not answering right now (the free limit may be used up for today)")
+
+    def _race(self, models, data, key, hedge):
+        """One step's decision from the quickest model that answers (see race). Returns the content, or None."""
+        def send(model):
+            req = urllib.request.Request(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                                         data=data, headers={"Content-Type": "application/json", "x-goog-api-key": key})
+            with urllib.request.urlopen(req, timeout=30 if model in SMART_MODELS else 12) as r:  # 12 s: a fast one is stuck
+                return json.load(r)["candidates"][0]["content"]
+
+        def failed(model, err):
+            if isinstance(err, urllib.error.HTTPError):
+                self.log("agent gemini", model, err.code)
+                if err.code in (401, 403):
+                    ON_KEY_REFUSED(key)
+                    raise KeyRefused("the Gemini key was refused")
+                cool(model, RETIRED if err.code == 404 else 60 if err.code == 429 else 20)
+            else:
+                self.log("agent gemini", model, repr(err)[:80])
+                if isinstance(err, OSError) and net_down():
+                    raise Offline("can't reach Google: the internet is down")  # no waiting: carry on offline
+                cool(model, 20)
+        return race(models, send, hedge, failed, lambda *a: self.log("agent gemini", *a))
 
     def _plan(self, task):
         """Think before acting: a short numbered plan from a thinking model (falls back to the fast model)."""
@@ -582,20 +722,41 @@ class Agent:
                   "Chrome (already signed in to their accounts) and can also operate the whole Windows desktop: apps, files, "
                   "Settings, keyboard shortcuts and PowerShell. Think about the most reliable way to get this done, and a "
                   "backup route if the first one fails. Write a short numbered plan (at most 8 steps): what to do, which sites "
-                  "or apps to use, what to check, and where to ask the user. Plain text only.")
+                  "or apps to use, what to check, and where to ask the user. You can't see the screen: don't plan steps "
+                  "to find or switch windows (the assistant brings an app to the front with its window tool, never by "
+                  "clicking the taskbar or desktop icons). Plain text only.")
         retry = "EARLIER ATTEMPTS" in task or "tried first and stopped" in task
         return think_text(prompt, self.log, max_tokens=700, smart=retry)[:1500]  # fast plan; think harder on a retry
 
     def _run_safe(self, task):
         """Run the task. If one agent gets stuck or fails, the other tries another way (browser <-> desktop, twice at most)."""
         agent, notes, hops = self, [], 0
+        for a in (self, self.partner):
+            if a is not None:
+                a.said_busy = False  # "Google's AI is busy" is said at most once per task
         try:
+            steps = []  # a common job first tries the fast way (seconds); what it did is passed on if it can't finish
+            try:
+                self.started_at, self.task_text = self.started_at or time.time(), task
+                done = self._fast(task, steps)
+            except Exception as e:
+                self.log("fast way failed", repr(e)[:150])
+                done = None
+            if done:
+                self._release()
+                self.log("fast job done", done[:150])
+                self.notify(done)
+                return
+            if steps:
+                self.log("fast way stopped", " | ".join(steps)[:200])
+                notes.append("Already done the quick way (carry on from here, don't redo it): " + "; ".join(steps))
             while True:
                 try:
                     out = agent._run(task, notes)
                 except Offline as e:
-                    self.log("agent: no internet", agent.kind, str(e)[:120])
-                    out = {"offline": True}
+                    self.log("agent: Gemini busy" if isinstance(e, Busy) else "agent: key refused" if isinstance(e, KeyRefused)
+                             else "agent: no internet", agent.kind, str(e)[:120])
+                    out = {"offline": True, "busy": isinstance(e, Busy), "refused": isinstance(e, KeyRefused)}
                 except Exception as e:
                     self.log("agent failed", agent.kind, repr(e)[:200])
                     offline = "Gemini" in str(e)  # the online service is down or at its limit: no point trying another way
@@ -604,13 +765,20 @@ class Agent:
                     agent._release()  # stop controlling your tab; it stays open for you to see
                 if out and out.get("offline"):  # the internet dropped mid-task: the offline helper carries on from here
                     if self.fallback is not None and agent is not self.fallback and not self.cancel.is_set():
-                        notes.append("The online helper was interrupted because the internet dropped. Carry on from what's "
+                        why = "Google's AI stayed busy" if out.get("busy") else "Google refused the Gemini key" if \
+                            out.get("refused") else "the internet dropped"
+                        notes.append(f"The online helper was interrupted because {why}. Carry on from what's "
                                      "on screen now; don't redo steps that are already done.")
-                        self.log("agent hands over", f"{agent.kind} -> {self.fallback.kind}", "no internet")
-                        self.progress("No internet: carrying on offline")
+                        self.log("agent hands over", f"{agent.kind} -> {self.fallback.kind}", "gemini busy" if out.get("busy")
+                                 else "key refused" if out.get("refused") else "no internet")
+                        if out.get("refused"):  # said out loud: you need to do something about it
+                            self.say(KEY_REFUSED_MSG)
+                        self.progress("Google's AI is busy: carrying on with my offline brain" if out.get("busy")
+                                      else "Carrying on with my offline brain" if out.get("refused")
+                                      else "No internet: carrying on offline")
                         agent = self.fallback
                         continue
-                    out = {"failed": OFFLINE_MSG, "final": True}
+                    out = {"failed": KEY_REFUSED_MSG if out.get("refused") else OFFLINE_MSG, "final": True}
                 if not out:
                     return  # finished (or stopped), and you've been told
                 why = out.get("note") or out.get("failed") or ""
@@ -644,15 +812,19 @@ class Agent:
             system += "\n\nEARLIER ATTEMPTS (do not repeat what failed; find a different way):\n" + "\n".join(notes)
         simple = not getattr(self, "always_plan", False) and len(task.split()) <= 9 and \
             not re.search(r"\b(and|then|after|also)\b", task, re.I) and not notes
-        plan = "" if simple else self._plan(task + ("\n" + "\n".join(notes) if notes else ""))  # simple jobs start at once
-        if plan:
-            self.plan_text = plan
-            self.log("agent plan", plan.replace("\n", " | ")[:300])
-            system += ("\n\nYOUR PLAN (made before starting; follow it, but adapt if the screen shows something different):\n"
-                       + plan + "\nIf an approach fails twice, step back and try a different one. Verify each result on the "
-                       "next screenshot before moving on.")
+        # Longer jobs get a plan, made alongside the first look at the screen (not before it): the first step waits at
+        # most PLAN_WAIT seconds for it, and if it comes later it's used from the next step on. Simple jobs start at once.
+        planned, planner, t0 = {}, None, time.time()
+        if not simple:
+            def make_plan():
+                try:
+                    planned["plan"] = self._plan(task + ("\n" + "\n".join(notes) if notes else ""))
+                except Exception as e:
+                    self.log("agent plan failed", repr(e)[:100])
+            planner = threading.Thread(target=make_plan, daemon=True)
+            planner.start()
         history, recent, errors, smart = [], collections.deque(maxlen=8), 0, False
-        similar = collections.deque(maxlen=8)
+        similar, same = collections.deque(maxlen=8), collections.deque(maxlen=8)
         for step in range(self.max_steps):
             if self.cancel.is_set():
                 self.notify("Okay, I stopped the task.")
@@ -698,7 +870,20 @@ class Agent:
                     trimmed.append(turn)
             said = ("\n\nTHE USER SAID DURING THE TASK (this overrides the plan; follow it):\n- " + "\n- ".join(self.user_said)
                     if self.user_said else "")
+            if planner is not None:
+                planner.join(max(0.0, t0 + PLAN_WAIT - time.time()))
+                if not planner.is_alive():
+                    planner, plan = None, planned.get("plan", "")
+                    if plan:
+                        self.plan_text = plan
+                        self.log("agent plan", f"(step {step + 1})", plan.replace("\n", " | ")[:300])
+                        system += ("\n\nYOUR PLAN (follow it, but adapt if the screen shows something different):\n" + plan +
+                                   "\nIf an approach fails twice, step back and try a different one. Verify each result on "
+                                   "the next screenshot before moving on.")
+            asked_at = time.time()
             content = self._gemini(trimmed, system + said, smart=smart or getattr(self, "prefer_smart", False))
+            if time.time() - asked_at > 6:
+                self.log("agent slow step", f"{time.time() - asked_at:.1f}s")
             if self.cancel.is_set():  # you said stop while it was thinking: don't do the step it just chose
                 self.notify("Okay, I stopped the task.")
                 return None
@@ -730,9 +915,14 @@ class Agent:
                 return None
             if name in ("use_desktop", "use_browser"):
                 return {"note": str(args.get("note", "")) or "it needs the other agent"}
-            sig = (name, json.dumps(args, sort_keys=True))
+            raw = (name, json.dumps(args, sort_keys=True))
+            # In the browser, the same click on a page that has changed isn't a repeat: 'select all, delete' batch after
+            # batch in Gmail is progress (8 Dec: it was called stuck and handed over, wasting 1.5 minutes).
+            state = hash((info.get("url"), text)) if self.kind == "browser" else 0
+            sig = raw + (state,)
             recent.append(sig)
-            near = loose_sig(name, args)  # the same step in other words (a few pixels off, a different 'why')
+            same.append(raw)  # the page may change on its own (ads, clocks): 6 identical steps in 8 is stuck anyway
+            near = loose_sig(name, args) + (state,)  # the same step in other words (a few pixels off, a different 'why')
             similar.append(near)
             try:
                 result = self._do(name, args, task)
@@ -757,7 +947,7 @@ class Agent:
                 smart = True
                 result["note"] = ("You already did exactly this. Check the element's current state in the list; "
                                   "if it is already done, move on; otherwise try a different action.")
-            if again >= 4 and name not in ("scroll", "wait", "wait_for_text", "read_page"):
+            if (again >= 4 or same.count(raw) >= 6) and name not in ("scroll", "wait", "wait_for_text", "read_page"):
                 return {"failed": f"it got stuck repeating the same step ({name})"}
             history.append({"role": "user", "parts": [{"functionResponse": {"name": name, "response": result}}]})
         return {"failed": "it ran out of steps"}

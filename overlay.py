@@ -143,6 +143,14 @@ class Surface:
             user32.ShowWindow(self.hwnd, 0)
             self.shown = False
 
+    def close(self):
+        """Gone for good (the screen changed size: new ones are made). Only from the thread that made it."""
+        self.hide()
+        user32.DestroyWindow(wt.HWND(self.hwnd))
+        gdi32.DeleteObject(self.bmp)
+        gdi32.DeleteDC(self.dc)
+        user32.ReleaseDC(None, self.screen)
+
 
 def text_mask(text, w, h, px, font="Segoe UI Variable Display", weight=500, center=False):
     """Anti-aliased white text rendered by Windows, returned as an alpha mask (h, w) 0..1."""
@@ -184,7 +192,22 @@ class Overlay:
 
     # ---- called from Pluto (any thread) ----
     def start(self):
-        threading.Thread(target=self._run, daemon=True).start()
+        threading.Thread(target=self._keep_running, daemon=True).start()
+
+    def _keep_running(self):
+        """Draw; build again when the screen changes size (a monitor plugged in, another resolution), and start again
+        after an error, so the glow doesn't vanish for the rest of the day."""
+        fails = 0
+        while True:
+            try:
+                if not self._run():
+                    return
+                fails = 0
+            except Exception:
+                fails += 1
+                if fails > 5:
+                    return
+                time.sleep(2)
 
     def show(self, state, text=""):
         """state: 'hello' | 'listening' | 'thinking' | 'speaking'."""
@@ -272,7 +295,7 @@ class Overlay:
 
         state, text, base, shown_at, hide_at, vis, target = "hidden", None, None, 0.0, None, 0.0, 0.0
         base_light = self.light
-        pending, msg, frame = [], wt.MSG(), 1 / 45
+        pending, msg, frame, checked = [], wt.MSG(), 1 / 45, time.time()
         while True:
             t_frame = time.time()
             while user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 1):
@@ -304,6 +327,12 @@ class Overlay:
                         e.hide()
                     self.pill.hide()
                     state, vis, text, base, self.mic_level = "hidden", 0.0, None, None, 0.0
+                if now - checked > 2:  # hidden: a good moment to notice the screen changed size
+                    checked = now
+                    if (user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)) != (W, H):
+                        for e in self.edges + [self.pill]:
+                            e.close()
+                        return True  # (what's still in the queue is drawn by the new ones)
                 try:
                     pending.append(self.q.get(timeout=0.25))  # idle: no drawing, no CPU
                 except queue.Empty:

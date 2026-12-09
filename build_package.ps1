@@ -25,7 +25,7 @@ $Zip = Join-Path $Dist "Pluto-Setup.zip"
 
 $AppFiles = "assistant.py", "voice.py", "micguard.py", "apps.py", "overlay.py", "agent.py", "desktop.py",
             "bridge.py", "cdp.py", "control.py", "control.html", "sessions.py", "builder.py", "uia.py", "quick.py",
-            "local_agent.py", "pluto.ico"
+            "local_agent.py", "fastjobs.py", "chatsend.py", "ocr.py", "report.py", "timers.py", "pluto.ico"
 $ExtFiles = "manifest.json", "bg.js"
 $InstAppFiles = "requirements.txt", "uninstall.ps1", "me.template.md"
 $TopFiles = "setup.ps1", "Setup Pluto.cmd", "README.txt"

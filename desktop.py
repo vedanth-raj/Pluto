@@ -62,19 +62,25 @@ def capture(max_w=1280):
     W, H = screen_size()
     sdc = user32.GetDC(None)
     mdc = gdi32.CreateCompatibleDC(sdc)
-    bits = ctypes.c_void_p()
-    bmi = BMIH(biSize=ctypes.sizeof(BMIH), biWidth=W, biHeight=-H, biPlanes=1, biBitCount=32)
-    bmp = gdi32.CreateDIBSection(mdc, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0)
-    gdi32.SelectObject(mdc, bmp)
-    gdi32.BitBlt(mdc, 0, 0, W, H, sdc, 0, 0, 0x00CC0020)  # SRCCOPY; windows excluded from capture stay hidden
-    img = np.ctypeslib.as_array((ctypes.c_ubyte * (W * H * 4)).from_address(bits.value)).reshape(H, W, 4)
-    nw = min(max_w, W)
-    nh = int(H * nw / W)
-    ys, xs = (np.arange(nh) * H / nh).astype(int), (np.arange(nw) * W / nw).astype(int)
-    rgb = img[ys][:, xs][..., [2, 1, 0]].copy()
-    gdi32.DeleteObject(bmp)
-    gdi32.DeleteDC(mdc)
-    user32.ReleaseDC(None, sdc)
+    bmp = None
+    try:  # always handed back: Pluto runs for days, and Windows gives each program only so many of these
+        bits = ctypes.c_void_p()
+        bmi = BMIH(biSize=ctypes.sizeof(BMIH), biWidth=W, biHeight=-H, biPlanes=1, biBitCount=32)
+        bmp = gdi32.CreateDIBSection(mdc, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0)
+        if not bmp or not bits.value:
+            raise OSError("Windows couldn't take a screenshot just now")
+        gdi32.SelectObject(mdc, bmp)
+        gdi32.BitBlt(mdc, 0, 0, W, H, sdc, 0, 0, 0x00CC0020)  # SRCCOPY; windows excluded from capture stay hidden
+        img = np.ctypeslib.as_array((ctypes.c_ubyte * (W * H * 4)).from_address(bits.value)).reshape(H, W, 4)
+        nw = min(max_w, W)
+        nh = int(H * nw / W)
+        ys, xs = (np.arange(nh) * H / nh).astype(int), (np.arange(nw) * W / nw).astype(int)
+        rgb = img[ys][:, xs][..., [2, 1, 0]].copy()
+    finally:
+        if bmp:
+            gdi32.DeleteObject(bmp)
+        gdi32.DeleteDC(mdc)
+        user32.ReleaseDC(None, sdc)
     return base64.b64encode(png(rgb)).decode(), nw, nh
 
 
@@ -234,9 +240,23 @@ def _key(vk=0, up=False, scan=0, unicode=False):
     return INPUT(1, _U(ki=KEYBDINPUT(vk, scan, (0x2 if up else 0) | (0x4 if unicode else 0), 0, 0)))
 
 
+def virtual_screen():
+    """All monitors together: (left, top, width, height). The main screen's top-left is (0, 0); another monitor can be
+    to its left or above it (negative), or to its right / below."""
+    w, h = user32.GetSystemMetrics(78), user32.GetSystemMetrics(79)  # SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN
+    if w <= 0 or h <= 0:
+        W, H = screen_size()
+        return 0, 0, W, H
+    return user32.GetSystemMetrics(76), user32.GetSystemMetrics(77), w, h  # SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN
+
+
 def move(x, y):
-    W, H = screen_size()
-    _send(_mouse(0x8001 | 0x4000, int(x * 65535 / max(1, W - 1)), int(y * 65535 / max(1, H - 1))))  # MOVE|ABSOLUTE|VIRTUALDESK
+    # MOVE|ABSOLUTE|VIRTUALDESK: 0..65535 spans every monitor, so the point is scaled against all of them. Scaled by the
+    # main screen alone, every click landed in the wrong place once a second monitor was plugged in.
+    left, top, w, h = virtual_screen()
+    nx = min(65535, max(0, int(round((x - left) * 65535 / max(1, w - 1)))))
+    ny = min(65535, max(0, int(round((y - top) * 65535 / max(1, h - 1)))))
+    _send(_mouse(0x8001 | 0x4000, nx, ny))
 
 
 def click(x, y, button="left", double=False):
@@ -258,6 +278,9 @@ VK = {"ctrl": 0x11, "control": 0x11, "alt": 0x12, "shift": 0x10, "win": 0x5B, "w
 VK.update({f"f{i}": 0x6F + i for i in range(1, 13)})
 VK.update({"prtsc": 0x2C, "printscreen": 0x2C, "insert": 0x2D, "volumeup": 0xAF, "volumedown": 0xAE, "volumemute": 0xAD,
            "playpause": 0xB3, "nexttrack": 0xB0, "prevtrack": 0xB1, "mediastop": 0xB2})
+# Punctuation keys have their own codes: ord('-') is 45, the Insert key, so "ctrl+-" (zoom out) pressed ctrl+Insert (copy)
+VK.update({"=": 0xBB, "plus": 0xBB, "-": 0xBD, "minus": 0xBD, ",": 0xBC, "comma": 0xBC, ".": 0xBE, "period": 0xBE,
+           "/": 0xBF, "slash": 0xBF, ";": 0xBA, "'": 0xDE, "[": 0xDB, "]": 0xDD, "\\": 0xDC, "`": 0xC0})
 
 
 def press(combo):
@@ -276,8 +299,12 @@ def type_text(text, delay=0.004):
         if ch == "\n":
             press("enter")
             continue
-        code = ord(ch)
-        _send(_key(scan=code, unicode=True), _key(scan=code, unicode=True, up=True))
+        units = ch.encode("utf-16-le")  # an emoji is two UTF-16 halves: each goes as its own key (one key cut it short)
+        keys = []
+        for i in range(0, len(units), 2):
+            code = int.from_bytes(units[i:i + 2], "little")
+            keys += [_key(scan=code, unicode=True), _key(scan=code, unicode=True, up=True)]
+        _send(*keys)
         time.sleep(delay)
 
 
@@ -346,17 +373,28 @@ def to_front(h):
 
 
 def close_window(name):
-    """Close an app's window, as clicking its X does (it may still ask to save your work). True if one was found."""
-    h = find_window(title_words(name))
+    """Close an app's window, as clicking its X does (it may still ask to save your work). True if one was found.
+    Whole words only, and never a whole browser window because one of its pages mentions the name (8 Dec: 'close it'
+    closed 'Monect - Remote connectivity'; 'close word' would have closed a 'Password manager' page's window)."""
+    h, _t = find_app(name, strict=True)
     if not h:
         return False
     user32.PostMessageW(h, 0x0010, 0, 0)  # WM_CLOSE
     return True
 
 
-def find_app(name):
-    """(window, title) of an open app by its spoken name: every word of the name must be in the window's title, and a
-    match in the app part ('... - WhatsApp') wins over one in a page or document name. (None, '') if it isn't open."""
+BROWSER_APP = re.compile(r"chrome|edge|firefox|brave|opera|vivaldi|\barc\b|browser", re.I)
+
+
+def has_word(w, text):
+    """'word' is in 'Document1 - Word' but not in 'Password manager'; 'note' is in 'Notes' but not in 'Notepad'."""
+    return re.search(rf"(?<![a-z0-9]){re.escape(w)}(?:s|es)?(?![a-z0-9])", text) is not None
+
+
+def find_app(name, strict=False):
+    """(window, title) of an open app by its spoken name: every word of the name must be a whole word in the window's
+    title, and a match in the app part ('... - WhatsApp') wins over one in a page or document name. strict (closing):
+    a page in a browser that merely mentions the name doesn't count. (None, '') if it isn't open."""
     try:
         import apps
         name = apps.MISHEARD.get(apps._n(name), name)  # "cloud" -> claude
@@ -366,8 +404,10 @@ def find_app(name):
     best = (None, "", -1)
     for h, t in app_windows():
         tl = t.lower()
-        if all(w in tl for w in words):
-            score = 2 if all(w in app_of(t).lower() for w in words) else 1
+        if all(has_word(w, tl) for w in words):
+            score = 2 if all(has_word(w, app_of(t).lower()) for w in words) else 1
+            if score == 1 and strict and BROWSER_APP.search(app_of(t)):
+                continue  # 'close YouTube' must not close all of Chrome: that's a tab (the brain or the tab commands)
             if score > best[2]:
                 best = (h, t, score)
     return best[0], best[1]
@@ -376,7 +416,7 @@ def find_app(name):
 def window_op(op, name=""):
     """minimize / maximize / restore / close / front, for an app by name, or (no name) the window you're looking at.
     Returns the app's name, or None when there's no such window. Closing works like its X (it may ask to save)."""
-    h, title = find_app(name) if name else front_window()
+    h, title = find_app(name, strict=op == "close") if name else front_window()
     if not h:
         return None
     if op == "minimize":
@@ -409,20 +449,48 @@ def battery():
     return {"percent": s.percent, "charging": s.ac == 1, "minutes_left": None if s.life == 0xFFFFFFFF else s.life // 60}
 
 
+# The programs that show Windows' Start menu and its search box (Windows 11, and 10 from 1903). Not
+# ShellExperienceHost: on Windows 11 that's the notifications and quick settings, where typing doesn't belong.
+START_HOSTS = {"startmenuexperiencehost.exe", "searchhost.exe", "searchapp.exe", "searchui.exe"}
+
+
+def start_in_front(wait=1.5):
+    """Is Windows' Start menu / search box in front (waiting up to `wait` seconds for it)?"""
+    end = time.time() + wait
+    while True:
+        if _front_process() in START_HOSTS:
+            return True
+        if time.time() >= end:
+            return False
+        time.sleep(0.08)
+
+
 def open_visibly(name, app=None, log=lambda *a: None):
     """Open an app the way a person does, on screen: Windows key, type its name, Enter, and it comes to the front.
     app = the Start-menu entry (apps.find). If search doesn't open it in a few seconds, it is launched directly."""
     words = title_words(app["name"] if app else name)
     already = find_window(words)
-    press("win")
-    time.sleep(0.55)
-    type_text(app["name"] if app else name, delay=0.03)
-    time.sleep(0.9)  # let Windows search find it
-    press("enter")
-    if bring_to_front(words, wait=5.0 if not already else 1.5):
-        return True
+    # Type only into Start / Search. If the Windows key didn't open it (Start was open already, so the key closed it, or
+    # a full-screen game kept the key), the name would go into the window you're in (a chat), and Enter would send it.
+    opened = False
+    for _ in range(2):
+        press("win")
+        if start_in_front(1.5):
+            opened = True
+            break
+    if opened:
+        type_text(app["name"] if app else name, delay=0.03)
+        time.sleep(0.9)  # let Windows search find it
+        if start_in_front(0.1):
+            press("enter")
+            if bring_to_front(words, wait=5.0 if not already else 1.5):
+                return True
+        log("open: Windows search didn't open it; starting it directly")
+    else:
+        log("open: the Start menu didn't come up; starting it directly")
+    if start_in_front(0.1):
+        press("esc")  # close Start / search (only them: Esc in your own window could cancel what you're doing)
     if app:  # search didn't do it: start it directly, then bring it forward
-        press("esc")
         subprocess.Popen(["explorer.exe", f"shell:AppsFolder\\{app['id']}"], creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         return bring_to_front(words, wait=6.0)
     return False
@@ -441,7 +509,7 @@ def open_site(name, log=lambda *a: None):
         os.startfile("https://www.google.com/search?q=" + urllib.parse.quote(name))
         bring_to_front(["chrome", "edge", "brave", "firefox"], wait=4)
         return None
-    page = b.open_tab("https://www.google.com")
+    page = browser_agent.open_tab_in_chrome("https://www.google.com")  # Chrome with no window open: opens one first
     bring_to_front(["chrome"], wait=3)
     try:
         for _ in range(30):  # page loaded and the search box is there
@@ -486,10 +554,10 @@ LOOK_PROMPT = ("This is a screenshot of the user's Windows laptop screen right n
 
 def describe(question="What is on my screen?"):
     """Pluto looks at the screen and answers about it (Gemini). None if Gemini can't be reached right now."""
-    shot, w, h = capture(1280)
     key = browser_agent.gemini_key()
     if not key:
         return None
+    shot, w, h = capture(1280)
     body = {"contents": [{"parts": [{"text": LOOK_PROMPT.format(title=(foreground() or "unknown")[:80], question=question[:300])},
                                     {"inlineData": {"mimeType": "image/png", "data": shot}}]}],
             "generationConfig": {"maxOutputTokens": 300, "temperature": 0.4}}
@@ -506,9 +574,10 @@ def describe(question="What is on my screen?"):
             except urllib.error.HTTPError as e:
                 if e.code in (401, 403):
                     return None
-            except (OSError, KeyError, ValueError):
+            except (OSError, KeyError, IndexError, TypeError, ValueError):  # no answer in it (e.g. blocked): next model
                 pass
-        time.sleep(3)
+        if attempt == 0:
+            time.sleep(3)  # busy: once more after a moment (not again after the last try)
     return None
 
 
@@ -518,8 +587,13 @@ per turn. You see a screenshot of the whole screen plus the active window's titl
 Coordinates: x and y are 0-1000 across the screenshot's width and height (0,0 = top-left, 1000,1000 = bottom-right).
 Point at the CENTRE of the thing you click. Always give 'target': a few words naming what you click (e.g. 'Bluetooth toggle').
 Be resourceful, like a skilled human helper: there is almost always a way. Pick the fastest reliable route:
+- window to minimize, maximize, restore, close or bring to the front any app's window (by name, or the one in front):
+  instant, no questions. Never use PowerShell or keyboard shortcuts for windows. To switch to an app use window (front)
+  or open_app: never click taskbar icons or desktop icons and shortcuts (they open other apps). If the app you need is
+  already in front on the screenshot, just carry on.
 - run_command (PowerShell) to find files, read system information, list installed apps, check settings, or start things.
-  Reading is instant; anything that changes the laptop is shown to the user and needs their yes.
+  Reading, opening, and creating, copying, moving or renaming what the task asks for run at once; deleting and other
+  changes the task didn't ask for need the user's yes.
 - open_item for files, folders, websites and Settings pages (e.g. ms-settings:bluetooth, ms-settings:display).
 - open_app; Windows search (press 'win', then type); keyboard shortcuts; then mouse clicks.
 - For anything on a website, call use_browser: the browser agent works precisely in the user's own Chrome, signed in.
@@ -532,7 +606,7 @@ Know-how:
   never send anything. Names may be misheard ('STM' for 'STME', 'Anshu' for 'Anshuman'): if nothing matches, try a
   shorter part of the name or a close spelling, and look through the chat list. Done = the chat is open on screen.
 - Sending a message (only when the user asked): open the chat, click the message box at the bottom (target:
-  'message box'), type the text and press Enter; Pluto checks with the user first.
+  'message box'), type the text and press Enter.
 - Spotify, YouTube and other apps with a search box: search there, then click the right result.
 - Be quick: no extra checking steps once the screenshot shows it worked.
 Rules: never type passwords, OTPs, card or ID numbers. Never get around CAPTCHAs, paywalls or security prompts.
@@ -555,6 +629,11 @@ DESK_DECLS = [
      "parameters": {"type": "object", "properties": {"amount": {"type": "integer"}}, "required": ["amount"]}},
     {"name": "open_app", "description": "Open a Windows app by name (Settings, WhatsApp, Telegram, Notepad, File Explorer...).",
      "parameters": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}},
+    {"name": "window", "description": "Minimize, maximize, restore, close or bring to the front an app's window. Leave 'app' "
+                                      "empty for the window in front. Instant; use this for any window job.",
+     "parameters": {"type": "object", "properties": {"action": {"type": "string", "enum": ["minimize", "maximize", "restore",
+                                                                                         "close", "front"]},
+                                                     "app": {"type": "string"}}, "required": ["action"]}},
     {"name": "wait", "description": "Wait a few seconds (max 60).",
      "parameters": {"type": "object", "properties": {"seconds": {"type": "integer"}}, "required": ["seconds"]}},
     {"name": "ask_user", "description": "Ask the user a question out loud and wait for the spoken answer.",
@@ -585,7 +664,8 @@ NO = {"error": "the user said NO. Do not try this action again; continue without
 # ---- PowerShell safety (checked in code, not left to the model) ----
 # Never run: security/system internals, passwords and keys, hidden or downloaded code.
 CMD_BLOCK = re.compile(
-    r"-e(nc|ncodedcommand)?\s|frombase64|invoke-expression|\biex\b|downloadstring|downloadfile|invoke-webrequest|\biwr\b|"
+    r"""(^|[\s'"])-e(c|n(c(o(d(e(d(c(o(m(m(a(n(d)?)?)?)?)?)?)?)?)?)?)?)?)?[\s:'"]|"""  # -EncodedCommand, any short form
+    r"frombase64|invoke-expression|\biex\b|downloadstring|downloadfile|invoke-webrequest|\biwr\b|"
     r"invoke-restmethod|\birm\b|start-bitstransfer|\bcurl\b|\bwget\b|certutil|bitsadmin|mppreference|defender|firewall|"
     r"advfirewall|bcdedit|vssadmin|wbadmin|diskpart|cipher\s+/w|format-volume|\bformat\s+[a-z]:|clear-disk|initialize-disk|"
     r"remove-partition|set-executionpolicy|\breg(\.exe)?\s+(add|delete|import)|-itemproperty|\bnet(\.exe)?\s+(user|localgroup)|"
@@ -606,6 +686,47 @@ SAFE_METHODS = re.compile(r"\.(tostring|trim|trimend|trimstart|split|replace|sub
 def _reads(seg):
     w = re.match(r"[\w.%?-]+", seg)
     return bool(w) and (READ_VERBS.match(w.group(0)) is not None or w.group(0).lower() in READ_WORDS)
+
+
+# Changes that are fine without a second yes when the task plainly asks for them: (command names, task words or None)
+EASY_CHANGES = [
+    (r"start-process|start|saps", None),  # opening an app, a file or a page: as harmless as open_item
+    (r"new-item|ni|mkdir|md", r"\b(create|make|new|add)\b"),
+    (r"copy-item|copy|cp|cpi", r"\bcop(y|ies)\b|\bduplicate\b"),
+    (r"move-item|move|mv|mi", r"\b(move|put)\b"),
+    (r"rename-item|ren|rni", r"\brename\b"),
+    (r"stop-process|kill|spps", r"\b(close|quit|exit|kill|stop|end|shut)\b"),
+]
+SCRIPTS = re.compile(r"\.(ps1|bat|cmd|vbs|js|msi|scr|reg)\b|-verb\s+runas|runas", re.I)
+# 'start powershell -c ...' or 'start setup.exe' runs whatever comes with it: not "just opening", so a person decides
+LAUNCHES_CODE = re.compile(r"\.(exe|com|lnk|hta|msix|appx|vbe|jse|wsf|py|pyw)\b|\b(powershell|pwsh|cmd|wscript|cscript|"
+                           r"mshta|rundll32|regsvr32|msiexec|bash|wsl|python[w\d.]*|py|node|wmic|forfiles|conhost)\b", re.I)
+
+
+def asked_change(cmd, task):
+    """A command that changes something, but only what the task plainly asked for: open something, create, copy, move or
+    rename, or close an app the task names. Deleting, settings, installs, scripts and anything else still ask."""
+    c = cmd.strip()
+    if not c or CMD_BLOCK.search(c) or SCRIPTS.search(c) or re.search(r"[{}()>]|::|`|\$\w+\s*=|\$\(", c):
+        return False  # anything clever (script blocks, variables, .NET, redirects) is judged by a person
+    changed = False
+    for seg in re.split(r"\|\||&&|[|;\n]", c):
+        seg = seg.strip()
+        if not seg or _reads(seg):
+            continue
+        verb = re.match(r"[\w.-]+", seg)
+        verb = verb.group(0).lower() if verb else ""
+        rule = next((words for names, words in EASY_CHANGES if re.fullmatch(names, verb)), "no")
+        if rule == "no" or (rule and not re.search(rule, task, re.I)):
+            return False
+        if verb in ("start-process", "start", "saps") and LAUNCHES_CODE.search(re.sub(r"https?://\S+", "", seg)):
+            return False  # a web link is fine; a shell, a script host or a program file is not
+        if verb in ("stop-process", "kill", "spps"):  # only apps the task names ("close Chrome completely")
+            names = re.findall(r"(?:-name\s+|get-process\s+|gps\s+)['\"]?([\w .-]+?)['\"]?(?:\s|$|,)", c, re.I)
+            if not names or not all(n.lower().strip() in task.lower() for n in names):
+                return False
+        changed = True
+    return changed
 
 
 def command_risk(cmd):
@@ -660,6 +781,15 @@ class DesktopAgent(browser_agent.Agent):
         self.page = None
         self.typed_into = ""  # each task starts with nothing typed
 
+    def _fast(self, task, steps):
+        """'Open the STME group in WhatsApp': search the app and click the chat, without asking Gemini (a few seconds;
+        8 Dec it took minutes step by step). The offline helper's way; it runs that itself, in its own loop."""
+        if self.kind != "desktop" or screen_locked():
+            return None  # locked: the usual way says so and waits for you
+        import local_agent
+        self.typed_into = ""
+        return local_agent.LocalAgent._send_chat(self, task, steps) or local_agent.LocalAgent._open_chat(self, task, steps)
+
     def _ready(self, minutes=3):
         """The laptop is locked: say so once, then wait (a few minutes at most) for you to unlock it.
         False if it stayed locked or you stopped the task."""
@@ -693,7 +823,8 @@ class DesktopAgent(browser_agent.Agent):
             return self._confirm(f"This changes a security or system setting: '{target[:60]}'. Should I do it?")
         # Enter in a chat app sends a message only in the message box; in the search box it just opens the chat
         searching = bool(browser_agent.SEARCHY.search(field if field is not None else target))
-        if enter and browser_agent.PEOPLE_SITES.search(self.last_url or "") and not searching:
+        if enter and browser_agent.PEOPLE_SITES.search(self.last_url or "") and not searching and \
+                not browser_agent.TASK_SENDS.search(task):  # you asked for the message to be sent: no second yes
             app = self.last_url.rsplit(" - ", 1)[-1][:30] if self.last_url else "that app"
             return self._confirm(f"This would send a message in {app}. Should I send it?")
         return self._allowed(target, self.last_url or "", task)
@@ -733,9 +864,20 @@ class DesktopAgent(browser_agent.Agent):
             scroll(int(a.get("amount", -3)))
             time.sleep(0.4)
             return {"ok": True}
+        if name == "window":
+            op, app = str(a.get("action", "")).lower(), str(a.get("app", "")).strip()
+            if op not in ("minimize", "maximize", "restore", "close", "front"):
+                return {"error": "action must be minimize, maximize, restore, close or front"}
+            done = window_op(op, app)
+            if not done:
+                return {"error": f"no {app or 'window'} is open" + (": open_app opens it" if app and op == "front" else "")}
+            time.sleep(0.4)
+            return {"ok": True, "window": done}
         if name == "run_command":
             cmd, why = str(a.get("command", "")).strip(), str(a.get("purpose", "")).strip()[:80] or "do this"
             risk = command_risk(cmd)
+            if risk == "ask" and asked_change(cmd, task):
+                risk = "asked"  # it changes only what you asked for (open, create, copy, move, rename, close that app)
             self.log("agent command", risk, cmd[:300])
             if risk == "block":
                 return {"error": "refused: that command touches security settings, passwords or keys, system internals, "
