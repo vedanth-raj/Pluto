@@ -57,6 +57,9 @@ foreach ($part in "app", "venv", "models\kokoro", "install.json") {
     $p = Join-Path $InstallDir $part
     if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Recurse -Force }
 }
+# (the voice's pronunciation data, kept here only if your Windows user name has non-English letters)
+$espeak = Join-Path $env:ProgramData "Pluto\espeak-ng-data"
+if (Test-Path -LiteralPath $espeak) { Remove-Item -LiteralPath $espeak -Recurse -Force -ErrorAction SilentlyContinue }
 $models = Join-Path $InstallDir "models"
 if ((Test-Path -LiteralPath $models) -and -not (Get-ChildItem -LiteralPath $models -Force)) { Remove-Item -LiteralPath $models -Force }
 if (-not (Get-ChildItem -LiteralPath $InstallDir -Force)) { Remove-Item -LiteralPath $InstallDir -Force }

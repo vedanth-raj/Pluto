@@ -39,6 +39,10 @@ $KokoroUrl = "https://github.com/thewh1teagle/kokoro-onnx/releases/download/mode
 $Sizes = [ordered]@{ "qwen3.5:0.8b" = 1.4; "qwen3.5:2b" = 2.7; "qwen3.5:4b" = 3.4; "qwen3.5:9b" = 6.6 }  # download, GB
 $BaseNeedGB = 2.5  # Python packages + speech models + voice
 $LogFile = Join-Path $env:TEMP "pluto-setup.log"
+# Pluto's speech packages exist for ordinary 64-bit (x64) Python only: not for 32-bit, nor for ARM (there x64 runs too)
+$IsX64 = "import sys, sysconfig; print(sys.executable if sysconfig.get_platform() == 'win-amd64' else '')"
+$VcName = "the Microsoft Visual C++ runtime"
+$VcLink = "https://aka.ms/vs/17/release/vc_redist.x64.exe"
 
 # ---------------------------------------------------------------- helpers
 function Write-Info([string]$Text, [string]$Color = "Gray") { Write-Host $Text -ForegroundColor $Color }
@@ -126,7 +130,7 @@ function Find-Python {
     foreach ($v in "3.12", "3.13", "3.11") {
         try {
             $ErrorActionPreference = "Continue"
-            $exe = & py "-$v" -c "import sys; print(sys.executable)" 2>$null
+            $exe = & py "-$v" -c $IsX64 2>$null
             $ok = ($LASTEXITCODE -eq 0)
             $ErrorActionPreference = "Stop"
             if ($ok -and $exe) { return ([string]$exe).Trim() }
@@ -135,10 +139,34 @@ function Find-Python {
     foreach ($d in (Join-Path $env:LOCALAPPDATA "Programs\Python"), $env:ProgramFiles) {
         foreach ($v in "Python312", "Python313", "Python311") {
             $exe = Join-Path $d "$v\python.exe"
-            if (Test-Path $exe) { return $exe }
+            if (Test-Path $exe) {
+                try {
+                    $ErrorActionPreference = "Continue"
+                    $real = & $exe -c $IsX64 2>$null
+                    $ErrorActionPreference = "Stop"
+                    if ($real) { return $exe }
+                } catch { $ErrorActionPreference = "Stop" }
+            }
         }
     }
     return $null
+}
+
+function Test-VcRuntime {
+    # Whisper (Pluto's ears) and the voice are built with Microsoft's Visual C++, and neither they nor Python bring its
+    # runtime along. Most PCs have it from another program, a fresh one may not; versions before 14.40 are too old.
+    foreach ($k in "HKLM:\SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64", "HKLM:\SOFTWARE\WOW6432Node\Microsoft\VisualStudio\14.0\VC\Runtimes\x64") {
+        $r = Get-ItemProperty $k -ErrorAction SilentlyContinue
+        if ($r -and $r.Installed -eq 1 -and ($r.Major -gt 14 -or ($r.Major -eq 14 -and $r.Minor -ge 40))) { return $true }
+    }
+    return $false
+}
+
+function Test-Speech {
+    # Do the speech libraries load on this PC?
+    $ErrorActionPreference = "Continue"
+    & $vpy -c "import ctranslate2, onnxruntime" 2>$null
+    return ($LASTEXITCODE -eq 0)
 }
 
 function Find-Ffmpeg {
@@ -227,9 +255,12 @@ try {
     if (-not $python) { $missing += "Python 3.12" }
     if (-not $ffmpeg) { $missing += "ffmpeg" }
     if (-not $ollama) { $missing += "Ollama" }
+    $vcOk = Test-VcRuntime
+    if (-not $vcOk) { $missing += $VcName }
     Write-Info ("Python: {0}" -f $(if ($python) { $python } else { "missing" }))
     Write-Info ("ffmpeg: {0}" -f $(if ($ffmpeg) { $ffmpeg } else { "missing" }))
     Write-Info ("Ollama: {0}" -f $(if ($ollama) { $ollama } else { "missing" }))
+    Write-Info ("Visual C++ runtime: {0}" -f $(if ($vcOk) { "installed" } else { "missing or too old" }))
     Write-Info "Install folder: $InstallDir"
 
     if ($DryRun) {
@@ -285,7 +316,7 @@ try {
     $installed = @()
     if ($missing) { Write-Step "Installing tools" }
     if (-not $python) {
-        Install-WithWinget "Python.Python.3.12" "Python 3.12" @("--scope", "user")
+        Install-WithWinget "Python.Python.3.12" "Python 3.12" @("--scope", "user", "--architecture", "x64")
         $python = Find-Python
         if (-not $python) { throw "Python 3.12 did not install. Install it from python.org (tick 'Add to PATH'), then run setup again." }
         $installed += "Python 3.12"
@@ -301,6 +332,10 @@ try {
         $ollama = Find-Ollama
         if (-not $ollama) { throw "Ollama did not install. Get it from https://ollama.com/download, then run setup again." }
         $installed += "Ollama"
+    }
+    if (-not $vcOk) {  # (not listed for the uninstaller: other programs use it too)
+        Write-Info "Windows may ask for permission to install $VcName." "Yellow"
+        Install-WithWinget "Microsoft.VCRedist.2015+.x64" $VcName
     }
 
     # 3. Pluto's files and Python environment
@@ -323,6 +358,13 @@ try {
     Write-Info "Installing Python packages (a few minutes)..."
     Invoke-Tool $vpy @("-m", "pip", "install", "--disable-pip-version-check", "-q", "--upgrade", "pip") "Updating pip"
     Invoke-Tool $vpy @("-m", "pip", "install", "--disable-pip-version-check", "-r", (Join-Path $App "requirements.txt")) "Installing Python packages"
+    if (-not (Test-Speech)) {
+        Write-Info "Pluto's speech libraries don't load yet: installing the newest $VcName." "Yellow"
+        Install-WithWinget "Microsoft.VCRedist.2015+.x64" $VcName
+        if (-not (Test-Speech)) {
+            throw "Pluto's speech libraries don't load on this PC. Install $VcName from $VcLink, restart the PC, then run setup again."
+        }
+    }
 
     # 4. Voice, ears and brain
     Write-Step "Downloading Pluto's voice and speech models"

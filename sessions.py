@@ -77,6 +77,18 @@ class Sessions:
             self._save(c)
             return c["id"], new
 
+    def unsay(self, text):
+        """That line turned out to be talk nearby (a film, other people): take its words out of the history. The line itself
+        stays, empty, so Pluto Control's count of the messages it has shown still fits."""
+        with self.lock:
+            for m in reversed(self.cur["messages"] if self.cur else []):
+                if m["who"] == "you" and m["text"] == str(text)[:4000]:
+                    m["text"] = "(talk nearby)"
+                    if self.cur["title"] == str(text).strip()[:80]:
+                        self.cur["title"] = ""  # the next thing you say names the conversation
+                    self._save(self.cur)
+                    return
+
     def end(self):
         """You said bye: the next thing you say starts a new conversation (Pluto's own late news still joins this one)."""
         with self.lock:

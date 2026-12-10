@@ -156,6 +156,14 @@ def _parse(t, text):
         return "volume", ("unmute", None)
     if re.fullmatch(r"what(?:'s| is) (?:the |my )?volume(?: level| at)?|how loud is it", t):
         return "volume", ("get", None)
+    # the microphone
+    m = re.fullmatch(r"(mute|unmute|turn off|turn on|switch off|switch on) (?:the |my |your )?(?:mic|microphone)|"
+                     r"turn (?:the |my |your )?(?:mic|microphone) (off|on)", t)
+    if m:
+        return "mic", "unmute" if (m.group(1) or m.group(2)) in ("unmute", "turn on", "switch on", "on") else "mute"
+    if re.fullmatch(r"(?:is|are) (?:the |my |your )?(?:mic|microphone) (?:muted|on|off|working)|"
+                    r"(?:can you )?(?:still )?hear me(?: now)?", t):
+        return "mic", "get"
     # music and videos
     if re.fullmatch(r"pause(?: (?:the |this |my )?(?:music|song|video|movie|playback|media|it|that))?", t):
         return "media", "playpause"
@@ -293,19 +301,107 @@ def _endpoint(iid="5CDF2C82-841E-4546-9722-0CF74078229A"):
                                               ctypes.byref(_GUID.of("A95664D2-9614-4F35-A746-DE8DB63617E6")), ctypes.byref(enum))
     if hr or not enum.value:
         raise OSError("no audio")
-    dev, vol = ctypes.c_void_p(), ctypes.c_void_p()
+    dev = ctypes.c_void_p()
     try:
         if _vcall(enum, 4, ctypes.c_long, ctypes.c_int(0), ctypes.c_int(1), ctypes.byref(dev)) or not dev.value:  # eRender, eMultimedia
             raise OSError("no speakers")
         try:
-            guid = _GUID.of(iid)
-            if _vcall(dev, 3, ctypes.c_long, ctypes.byref(guid), ctypes.c_uint32(0x17), ctypes.c_void_p(), ctypes.byref(vol)) or not vol.value:
-                raise OSError("no volume control")
+            return _control(dev, iid)
         finally:
             _vcall(dev, 2, ctypes.c_ulong)
     finally:
         _vcall(enum, 2, ctypes.c_ulong)
+
+
+def _control(dev, iid):
+    """A control (by its interface id) of one sound device."""
+    vol, guid = ctypes.c_void_p(), _GUID.of(iid)
+    if _vcall(dev, 3, ctypes.c_long, ctypes.byref(guid), ctypes.c_uint32(0x17), ctypes.c_void_p(), ctypes.byref(vol)) or not vol.value:
+        raise OSError("no volume control")
     return vol
+
+
+class _PropKey(ctypes.Structure):
+    _fields_ = [("fmtid", _GUID), ("pid", ctypes.c_uint32)]
+
+
+class _PropVariant(ctypes.Structure):
+    _fields_ = [("vt", ctypes.c_ushort), ("pad", ctypes.c_ushort * 3), ("p", ctypes.c_void_p), ("p2", ctypes.c_void_p)]
+
+
+def _device_name(dev):
+    """A sound device's name as Windows shows it ('Microphone Array (Realtek(R) Audio)')."""
+    store, pv = ctypes.c_void_p(), _PropVariant()
+    if _vcall(dev, 4, ctypes.c_long, ctypes.c_uint32(0), ctypes.byref(store)) or not store.value:
+        return ""
+    try:
+        key = _PropKey(_GUID.of("A45C254E-DF1C-4EFD-8020-67D146A850E0"), 14)  # PKEY_Device_FriendlyName
+        if _vcall(store, 5, ctypes.c_long, ctypes.byref(key), ctypes.byref(pv)) or pv.vt != 31 or not pv.p:  # VT_LPWSTR
+            return ""
+        return ctypes.wstring_at(pv.p)
+    finally:
+        ctypes.windll.ole32.PropVariantClear(ctypes.byref(pv))
+        _vcall(store, 2, ctypes.c_ulong)
+
+
+def _mic_volume(name):
+    """The volume control (IAudioEndpointVolume) of the microphone with this name. OSError if it isn't there."""
+    ctypes.windll.ole32.CoInitialize(None)
+    enum, mics, n = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_uint32()
+    hr = ctypes.windll.ole32.CoCreateInstance(ctypes.byref(_GUID.of("BCDE0395-E52F-467C-8E3D-C4579291692E")), None, 0x17,
+                                              ctypes.byref(_GUID.of("A95664D2-9614-4F35-A746-DE8DB63617E6")), ctypes.byref(enum))
+    if hr or not enum.value:
+        raise OSError("no audio")
+    try:
+        if _vcall(enum, 3, ctypes.c_long, ctypes.c_int(1), ctypes.c_uint32(1), ctypes.byref(mics)) or not mics.value:  # eCapture, active
+            raise OSError("no microphones")
+    finally:
+        _vcall(enum, 2, ctypes.c_ulong)
+    try:
+        _vcall(mics, 3, ctypes.c_long, ctypes.byref(n))
+        for i in range(n.value):
+            dev = ctypes.c_void_p()
+            if _vcall(mics, 4, ctypes.c_long, ctypes.c_uint32(i), ctypes.byref(dev)) or not dev.value:
+                continue
+            try:
+                if _device_name(dev) == name:
+                    return _control(dev, "5CDF2C82-841E-4546-9722-0CF74078229A")
+            finally:
+                _vcall(dev, 2, ctypes.c_ulong)
+    finally:
+        _vcall(mics, 2, ctypes.c_ulong)
+    raise OSError("no microphone by that name")
+
+
+mic_name = lambda: ""  # noqa: E731  (the microphone Pluto listens with; set by assistant.py)
+
+
+def mic_muted(name):
+    """Is this microphone muted in Windows (the mic key on the keyboard, or Sound settings)? None if Windows can't say.
+    Only looks: the mic isn't opened."""
+    try:
+        vol = _mic_volume(name)
+    except OSError:
+        return None
+    try:
+        muted, level = wt.BOOL(), ctypes.c_float(1)
+        if _vcall(vol, 15, ctypes.c_long, ctypes.byref(muted)) or _vcall(vol, 9, ctypes.c_long, ctypes.byref(level)):
+            return None
+        return bool(muted.value) or level.value < 0.01
+    finally:
+        _vcall(vol, 2, ctypes.c_ulong)
+
+
+def mute_mic(name, on):
+    """Mute or unmute this microphone in Windows (only when you ask). OSError if it isn't there."""
+    vol = _mic_volume(name)
+    try:
+        _vcall(vol, 14, ctypes.c_long, wt.BOOL(bool(on)), ctypes.c_void_p())  # SetMute
+        level = ctypes.c_float(1)
+        if not on and not _vcall(vol, 9, ctypes.c_long, ctypes.byref(level)) and level.value < 0.01:
+            _vcall(vol, 7, ctypes.c_long, ctypes.c_float(0.8), ctypes.c_void_p())  # its volume was all the way down too
+    finally:
+        _vcall(vol, 2, ctypes.c_ulong)
 
 
 def volume(action, amount=None):
@@ -514,6 +610,20 @@ def run(what, arg, app_list=()):
         if action == "unmute":
             return f"[happy] Sound's back on, at {level} percent."
         return f"[calm] Volume {level} percent." + (" It's still muted." if muted else "")
+    if what == "mic":
+        name = mic_name()
+        try:
+            if arg != "get":
+                mute_mic(name, arg == "mute")
+            muted = mic_muted(name)
+        except OSError:
+            return "[sympathetic] I can't reach the microphone's switch from here."
+        if muted:
+            return ("[calm] Okay, your mic is muted. I can't hear you until you unmute it: press the mic key, or type "
+                    "\"unmute my mic\" to me in Pluto Control." if arg == "mute" else
+                    "[sympathetic] Your mic is muted, so I can't hear you. Press the mic key, or type \"unmute my mic\" to me."
+                    if arg == "get" else "[sympathetic] It's still muted. Try the mic key on your keyboard.")
+        return "[happy] Your mic's on. I can hear you."
     if what == "media":
         desktop.press(arg)
         return {"playpause": "[calm] Done.", "nexttrack": "[happy] Next one.", "prevtrack": "[calm] Going back one."}[arg]

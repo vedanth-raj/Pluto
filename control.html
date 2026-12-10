@@ -239,6 +239,9 @@ body[data-s=listening] #talk{color:#fff;background:var(--ok);animation:ring 1.6s
       <label class="field"><span>Stop listening after a quiet spell (then say "Hey Pluto" again)</span><select id="quiet">
         <option value="15">15 seconds</option><option value="30">30 seconds</option><option value="60">1 minute</option>
         <option value="120">2 minutes</option><option value="0">Never (only when I say "Bye Pluto")</option></select></label>
+      <label class="field"><span>When the screen is off, listen</span><select id="scroff">
+        <option value="plugged">Only when plugged in (lets the battery rest)</option><option value="always">Always</option>
+        <option value="never">Never</option></select></label>
       <div class="field sw"><span>Not hearing you well?</span><button class="btn" id="miccheck" style="height:30px;padding:0 12px">Mic check</button></div>
     </div>
     <div class="gh">Privacy &amp; start-up</div>
@@ -300,7 +303,7 @@ function applyTheme(t){if(themeForced)return;lastTheme=t;const r=document.docume
 function show(msgs,replace){const log=$("log");if(replace){log.replaceChildren();lastDay="";lastWho=""}const e=log.querySelector(".empty");if(e&&msgs.length)e.remove();
   if(!msgs.length&&!log.children.length){log.appendChild(emptyNote());return}for(const m of msgs)addMsg(m);if(msgs.length)log.scrollTop=1e9}
 function clockLeft(s){const h=Math.floor(s/3600),m=Math.floor(s%3600/60),x=s%60;return (h?h+":"+String(m).padStart(2,"0"):m)+":"+String(x).padStart(2,"0")}
-function stateKey(s){s=s||"";if(/^Paused/.test(s))return "paused";if(/^Speaking/.test(s))return "speaking";if(/^Working/.test(s))return "working";
+function stateKey(s){s=s||"";if(/^(Paused|Your microphone|Resting)/.test(s))return "paused";if(/^Speaking/.test(s))return "speaking";if(/^Working/.test(s))return "working";
   if(/^Listening/.test(s))return "listening";if(/^Starting/.test(s))return "thinking";return "idle"}
 function niceState(s){if(/^Working/.test(s))return "Working on a task";if(/^Speaking/.test(s))return "Speaking · talk over me to interrupt";if(/^Waiting/.test(s))return 'Waiting for "Hey Pluto"';return s}
 async function poll(){if(polling)return;polling=true;try{const r=await api("/api/state?sid="+encodeURIComponent(sid||"")+"&n="+n);st=r.status;
@@ -309,7 +312,7 @@ async function poll(){if(polling)return;polling=true;try{const r=await api("/api
   const on=st.mode!=="offline"&&st.online;$("modeT").textContent=st.mode==="offline"?"Offline mode":(on?"Online":st.key_refused?"Offline · Gemini key refused":"Offline · no internet");$("mode").classList.toggle("on",on);
   let linked=!!st.chrome;try{if(linked)localStorage.setItem("plutoChrome","1");linked=linked||localStorage.getItem("plutoChrome")==="1"}catch(e){}
   $("chromeT").textContent=st.chrome?"Chrome linked":(linked?"Chrome not open":"Chrome not linked");$("chrome").classList.toggle("on",!!st.chrome);
-  $("earsT").textContent=!st.mic&&!/^Starting/.test(st.state)?"No microphone":(st.ears==="cuda"?"Accurate ears":"Mic ready");$("ears").classList.toggle("on",!!st.mic);
+  $("earsT").textContent=!st.mic&&!/^Starting/.test(st.state)?"No microphone":st.mic_muted?"Mic muted":(st.ears==="cuda"?"Accurate ears":"Mic ready");$("ears").classList.toggle("on",!!st.mic&&!st.mic_muted);
   $("hk").textContent=st.hotkey&&st.hotkey.indexOf("no free")<0?'Say "Hey Pluto" or press '+st.hotkey:'Say "Hey Pluto"';
   const t=$("task");t.classList.toggle("show",!!st.task);if(st.task){$("taskT").textContent=st.task_text||"Working on it";$("taskD").textContent=st.doing||"Thinking about the next step…"}
   let woke=st.wakes>0;try{if(woke)localStorage.setItem("plutoWoke","1");woke=woke||localStorage.getItem("plutoWoke")==="1"}catch(e){}
@@ -332,8 +335,9 @@ async function micPoll(){try{const m=await api("/api/mic"),line=m.trigger||0.004
   $("micName").textContent=m.device?"In use: "+m.device:"No microphone found";
   $("micBar").style.width=micPct(m.level)+"%";$("micLine").style.left=micPct(line)+"%";
   $("micBar").style.background=m.level>=line?"var(--ok)":"var(--faint)";
-  $("micState").textContent=m.paused_for?"Paused: "+m.paused_for+" is using the mic":(m.listening?"Listening to you":'Waiting for "Hey Pluto"');
+  $("micState").textContent=m.paused_for?"Paused: "+m.paused_for+" is using the mic":m.muted?"Muted in Windows":(m.listening?"Listening to you":'Waiting for "Hey Pluto"');
   $("micHint").textContent=m.paused_for?"Pluto never listens while another app (a call, a recorder) is using the mic."
+    :m.muted?"Your microphone is muted. Press the mic key on your keyboard, or unmute it in Windows Settings, System, Sound."
     :(m.noise>line*0.5?"It's noisy around you, so the line moved up. Move closer to the mic, or somewhere quieter."
     :"Talk normally. The bar should turn green and pass the line when you speak.");
   if(m.heard.length)$("micHeard").replaceChildren(...m.heard.slice().reverse().map(x=>{
@@ -377,13 +381,13 @@ $("gear").onclick=()=>{$("name").value=st.user_name&&st.user_name!=="friend"?st.
   const hint={"qwen3.5:0.8b":"smallest, quickest","qwen3.5:2b":"small and quick","qwen3.5:4b":"balanced, good for most laptops","qwen3.5:9b":"smartest, needs an 8 GB graphics card"};
   for(const m of st.models||[]){const o=el("option","",hint[m]?m+"  ("+hint[m]+")":m);o.value=m;o.selected=m===st.offline_model;sel.appendChild(o)}
   $("startup").checked=!!st.startup;$("savehist").checked=st.save_history!==false;$("gkey").value="";
-  $("quiet").value=String(st.convo_quiet==null?30:st.convo_quiet);$("logdays").value=String(st.log_days||7);
+  $("quiet").value=String(st.convo_quiet==null?30:st.convo_quiet);$("logdays").value=String(st.log_days||7);$("scroff").value=st.screen_off||"plugged";
   for(const b of document.querySelectorAll("#theme button"))b.classList.toggle("on",b.dataset.t===(st.theme||"system"));
   $("verT").textContent="Pluto "+(st.version||"")+(updInfo&&updInfo.update?" · version "+updInfo.latest+" is ready":"");
   $("gkey").placeholder=st.key_refused?"Google refused your key. Paste a new one":st.gemini?"Key saved. Paste a new one to replace it":"Paste a key from aistudio.google.com/apikey";
   $("info").textContent=(st.mic?"Mic: "+st.mic:"")+(st.hotkey?" · Talk key: "+st.hotkey:"");openSheet("settings")};
 $("save").onclick=async()=>{const r=await api("/api/settings",{user_name:$("name").value,offline_model:$("model").value,startup:$("startup").checked,
-  save_history:$("savehist").checked,convo_quiet:$("quiet").value,log_days:$("logdays").value,gemini_key:$("gkey").value.trim()});if(r&&r.error){$("info").textContent=r.error;return}
+  save_history:$("savehist").checked,convo_quiet:$("quiet").value,log_days:$("logdays").value,screen_off:$("scroff").value,gemini_key:$("gkey").value.trim()});if(r&&r.error){$("info").textContent=r.error;return}
   $("gkey").value="";closeSheets();toast(r&&r.note?r.note:"Settings saved")};
 for(const b of document.querySelectorAll("#theme button"))b.onclick=()=>{applyTheme(b.dataset.t);api("/api/settings",{theme:b.dataset.t})};
 async function connectKey(){const k=$("ckey").value.trim();$("cerr").textContent="";if(!k){$("cerr").textContent="Paste your key first.";return}
@@ -399,11 +403,16 @@ for(const a of document.querySelectorAll("[data-copy],[data-copy-from]"))a.oncli
   const t=a.dataset.copy||$(a.dataset.copyFrom).textContent;navigator.clipboard.writeText(t).then(()=>toast("Copied"),()=>toast("Couldn't copy"))};
 async function checkUpdate(force){try{updInfo=await api("/api/update"+(force?"?force=1":""))}catch(e){return null}
   $("upd").classList.toggle("show",!!updInfo.update);return updInfo}
-$("upd").onclick=()=>window.open(updInfo&&updInfo.url||"https://main.dawsg4yjdurrr.amplifyapp.com","_blank","noopener");
+async function doUpdate(){const page=()=>window.open(updInfo&&updInfo.url||"https://main.dawsg4yjdurrr.amplifyapp.com","_blank","noopener");
+  if(!updInfo||!updInfo.itself)return page();
+  if(!confirm("Update Pluto to version "+updInfo.latest+"? The installer opens in its own window. Your name, key, settings and history stay."))return;
+  toast("Downloading the update…");const r=await api("/api/update",{}).catch(()=>({error:"Pluto isn't answering."}));
+  if(r.error){toast(r.error+" Opening the download page.");page()}else toast("The installer has opened. Follow it there.")}
+$("upd").onclick=doUpdate;
 $("chk").onclick=async()=>{$("verT").textContent="Checking…";const u=await checkUpdate(true);
   if(!u){$("verT").textContent="Couldn't check right now";return}
   if(u.error)$("verT").textContent="Pluto "+u.current+" · couldn't check right now";
-  else if(u.update){$("verT").replaceChildren(document.createTextNode("Version "+u.latest+" is ready · "));const a=el("a","","Download");a.href=u.url;a.target="_blank";a.rel="noopener";$("verT").appendChild(a)}
+  else if(u.update){$("verT").replaceChildren(document.createTextNode("Version "+u.latest+" is ready · "));const a=el("a","",u.itself?"Update now":"Download");a.href=u.url;a.onclick=e=>{e.preventDefault();doUpdate()};$("verT").appendChild(a)}
   else $("verT").textContent="Pluto "+u.current+" · you're up to date"};
 $("rep").onclick=()=>{$("repbox").hidden=!$("repbox").hidden;if(!$("repbox").hidden)$("repnote").focus()};
 $("repgo").onclick=async()=>{const m=$("repmsg");$("repgo").disabled=true;m.textContent="Making it…";

@@ -420,6 +420,20 @@ def strip_echo(heard, spoken):
     return " ".join(toks[k + 1:]).strip() if k >= 1 else heard
 
 
+def espeak_data(path, shared=None):
+    """Where the voice's pronunciation data (espeak-ng) is, on a path of plain English letters. espeak can't open a path
+    with any others, and then it doesn't just fail: it ends the whole program. So for a Windows user called José or राज,
+    Pluto would crash at every start; for them the data (18 MB) is copied once to a folder every user has."""
+    if path.isascii():
+        return path
+    shared = shared or os.path.join(os.environ.get("ProgramData", "C:/ProgramData"), "Pluto", "espeak-ng-data")
+    if not os.path.exists(os.path.join(shared, "phontab")):
+        part = f"{shared}.{os.getpid()}"
+        shutil.copytree(path, part)
+        os.replace(part, shared)
+    return shared
+
+
 class Mouth:
     """Pluto's voice (Kokoro, offline) with feelings.
 
@@ -439,8 +453,12 @@ class Mouth:
         self.playing, self.started, self.heard_until = False, 0.0, 0.0
         self.on_level = None  # called with Pluto's loudness every 20 ms while it talks (the glow waves with it)
         try:
+            import espeakng_loader
             from kokoro_onnx import Kokoro
-            self.tts = Kokoro(os.path.join(KOKORO_DIR, "kokoro-v1.0.onnx"), os.path.join(KOKORO_DIR, "voices-v1.0.bin"))
+            from kokoro_onnx.config import EspeakConfig
+            data = espeak_data(espeakng_loader.get_data_path())
+            self.tts = Kokoro(os.path.join(KOKORO_DIR, "kokoro-v1.0.onnx"), os.path.join(KOKORO_DIR, "voices-v1.0.bin"),
+                              espeak_config=EspeakConfig(data_path=data))
         except Exception:
             self.tts = None  # falls back to the Windows voice
         try:

@@ -175,6 +175,7 @@ class LocalAgent(desktop.DesktopAgent):
     # Pluto plugs in its own versions (the model chosen for this PC, and starting Ollama when it isn't running)
     model = staticmethod(lambda: _settings().get("offline_model") or "qwen3.5:4b")
     ensure_ollama = staticmethod(_start_ollama)
+    stay = staticmethod(lambda: "5m")  # how long the model stays in memory after a step (set by assistant.py)
 
     # ---- seeing ----
     def _look(self, shot_if_empty=True):
@@ -209,7 +210,7 @@ class LocalAgent(desktop.DesktopAgent):
         msg = {"role": "user", "content": prompt}
         if shot:
             msg["images"] = [shot]
-        body = {"model": self.model(), "stream": False, "think": False, "keep_alive": "60m", "format": SCHEMA,
+        body = {"model": self.model(), "stream": False, "think": False, "keep_alive": self.stay(), "format": SCHEMA,
                 "options": {"temperature": 0.1, "num_ctx": CTX, "num_predict": 150},
                 "messages": [{"role": "system", "content": RULES}, msg]}
         for attempt in (0, 1):

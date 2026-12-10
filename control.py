@@ -5,12 +5,14 @@ must be 127.0.0.1/localhost (blocks DNS-rebinding), and POSTs must be JSON. Webs
 
 Open it:  pythonw control.py --open   (starts Pluto first if it isn't running)
 """
+import hashlib
 import json
 import os
 import re
 import secrets
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -71,6 +73,10 @@ def status(p):
         state = "Speaking (talk over me to interrupt)" if getattr(p, "gate", None) else "Speaking"
     elif busy:
         state = "Working: " + ((busy.report().get("doing_now") if hasattr(busy, "report") else "") or busy.status_text)[:70]
+    elif getattr(p, "mic_muted", False):
+        state = "Your microphone is muted: type to Pluto below"
+    elif getattr(p, "resting", False):
+        state = "Resting: the screen is off"
     elif p.convo:
         state = "Listening"
     else:
@@ -81,6 +87,7 @@ def status(p):
             "hotkey": getattr(p, "hotkey", ""), "mic": getattr(p, "device", ""), "user_name": A.user_name(),
             "offline_model": A.brain_model(), "models": MODELS, "startup": os.path.exists(startup_link()),
             "brain": A._online.get("model", ""), "save_history": s.get("save_history", True), "convo_quiet": A.convo_quiet(), "log_days": A.log_days(),
+            "screen_off": A.screen_off(), "mic_muted": getattr(p, "mic_muted", False),
             "theme": s.get("theme", "system"), "version": version(),
             "task_text": getattr(busy, "task_text", "")[:140] if busy else "",
             "doing": (busy.report().get("doing_now", "") if busy and hasattr(busy, "report") else "")[:140],
@@ -117,7 +124,7 @@ def check_update(force=False):
     if _update["info"] and not force and time.time() - _update["t"] < 6 * 3600:
         return _update["info"]
     cur = version()
-    info = {"current": cur, "latest": cur, "update": False, "url": DOWNLOAD_PAGE}
+    info = {"current": cur, "latest": cur, "update": False, "url": DOWNLOAD_PAGE, "itself": can_update_itself()}
     try:
         req = urllib.request.Request(RELEASES, headers={"User-Agent": "Pluto", "Accept": "application/vnd.github+json"})
         with urllib.request.urlopen(req, timeout=8) as r:
@@ -130,6 +137,45 @@ def check_update(force=False):
     # an answer is kept for 6 hours; a failed check (no internet yet) only for 10 minutes
     _update.update(t=time.time() - (6 * 3600 - 600 if "error" in info else 0), info=info)
     return info
+
+
+INSTALLER = "PlutoSetup.exe"
+INSTALLER_FROM = "https://github.com/vedanth-raj/Pluto/releases/download/"
+
+
+def can_update_itself():
+    """Is this the copy that setup installs (and would replace)? Not a copy run from some other folder."""
+    here = os.path.normcase(os.path.dirname(HERE))
+    return here == os.path.normcase(os.path.join(os.environ.get("LOCALAPPDATA", ""), "Pluto"))
+
+
+def install_update():
+    """You pressed Update now: download the newest installer from Pluto's GitHub page, check that it's exactly the file
+    GitHub lists there (its SHA-256), and open it. Returns '' when it has opened, else what went wrong."""
+    try:
+        req = urllib.request.Request(RELEASES, headers={"User-Agent": "Pluto", "Accept": "application/vnd.github+json"})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            rel = json.load(r)
+        if _vt(rel.get("tag_name", "")) <= _vt(version()):
+            return "You already have the newest version."
+        a = next((x for x in rel.get("assets", []) if x.get("name") == INSTALLER), None)
+        want = re.fullmatch(r"sha256:([0-9a-f]{64})", str((a or {}).get("digest") or ""))
+        if not a or not want or not str(a.get("browser_download_url", "")).startswith(INSTALLER_FROM):
+            return "The new version can't be installed from here."
+        req = urllib.request.Request(a["browser_download_url"], headers={"User-Agent": "Pluto"})
+        with urllib.request.urlopen(req, timeout=60) as r:
+            data = r.read(100_000_000)
+        if hashlib.sha256(data).hexdigest() != want.group(1):
+            return "The download didn't arrive whole, so it wasn't opened."
+        path = os.path.join(tempfile.mkdtemp(prefix="pluto-update-"), INSTALLER)
+        with open(path, "wb") as f:
+            f.write(data)
+        os.startfile(path)
+        return ""
+    except (OSError, ValueError, AttributeError) as e:
+        import assistant
+        assistant.log("update failed", repr(e)[:120])
+        return "The update couldn't be downloaded."
 
 
 def check_key(key):
@@ -321,6 +367,8 @@ def make_handler(p, tok):
                     s["save_history"] = bool(body["save_history"])
                 if str(body.get("convo_quiet", "")).isdigit() and int(body["convo_quiet"]) in A.QUIET_CHOICES:
                     s["convo_quiet"] = int(body["convo_quiet"])  # seconds of quiet before a conversation ends; 0 = never
+                if body.get("screen_off") in A.micguard.SCREEN_OFF:
+                    s["screen_off"] = body["screen_off"]  # with the screen off, listen: when plugged in, always, never
                 if str(body.get("log_days", "")).isdigit() and int(body["log_days"]) in A.LOG_CHOICES:
                     s["log_days"] = int(body["log_days"])  # days Pluto's log keeps what it heard and did
                 key = str(body.get("gemini_key", "")).strip()
@@ -343,6 +391,11 @@ def make_handler(p, tok):
                 if "startup" in body and bool(body["startup"]) != os.path.exists(startup_link()):
                     set_startup(bool(body["startup"]))
                 return self._send(200, {"ok": True, "note": note, "status": status(p)})
+            if path == "/api/update":  # Update now: the installer opens in its own window (and closes Pluto itself)
+                if not can_update_itself():
+                    return self._send(409, {"error": "This copy of Pluto wasn't installed with the installer."})
+                wrong = install_update()
+                return self._send(502, {"error": wrong}) if wrong else self._send(200, {"ok": True})
             if path == "/api/mic":  # a mic picked in the mic check ('' = let Pluto choose the best one)
                 name = str(body.get("device", "") or "")
                 if not getattr(p, "voice", None):

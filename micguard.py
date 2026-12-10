@@ -11,6 +11,7 @@ import os
 import subprocess
 import sys
 import time
+import uuid
 import winreg
 
 KEY = r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone"
@@ -110,6 +111,96 @@ def users():
         elif _in_use(winreg.HKEY_CURRENT_USER, KEY + "\\" + sub):
             out.append(_pretty(sub))
     return out
+
+
+# ---- the screen is off: should Pluto's mic close too? ----
+# An open mic counts as audio playing, and Windows won't let a PC go to sleep by itself while audio plays. So with the
+# mic always open, a laptop on battery would never sleep. When its screen goes off on battery, or its lid is shut, Pluto
+# closes the mic; it opens again as soon as the screen is back on.
+SCREEN_OFF = ("plugged", "always", "never")  # with the screen off, listen: only when plugged in (default), always, never
+_power = {"screen": 1, "lid": 1}  # as Windows last reported: screen 0 off, 1 on, 2 dimmed; lid 0 shut, 1 open
+_watch = []  # what Windows calls back into: must stay alive
+
+
+class _GUID(ctypes.Structure):
+    _fields_ = [("d", ctypes.c_ubyte * 16)]
+
+
+class _PowerSetting(ctypes.Structure):  # POWERBROADCAST_SETTING
+    _fields_ = [("guid", _GUID), ("size", wt.DWORD), ("value", wt.DWORD)]
+
+
+class _Subscribe(ctypes.Structure):  # DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS
+    _fields_ = [("callback", ctypes.c_void_p), ("context", ctypes.c_void_p)]
+
+
+_ON_POWER = ctypes.WINFUNCTYPE(wt.ULONG, ctypes.c_void_p, wt.ULONG, ctypes.c_void_p)
+
+
+def watch_power():
+    """Ask Windows to say when the screen goes off or on and when the lid is shut or opened (it also says how they are
+    now). True if it will. If it can't, Pluto simply listens all the time."""
+    if _watch:
+        return True
+    names = {uuid.UUID("6fe69556-704a-47a0-8f24-c28d936fda47").bytes_le: "screen",  # GUID_CONSOLE_DISPLAY_STATE
+             uuid.UUID("ba3e0f4d-b817-4094-a2d1-d56379e6a0f3").bytes_le: "lid"}     # GUID_LIDSWITCH_STATE_CHANGE
+
+    def changed(context, kind, setting):
+        if kind == 0x8013 and setting:  # PBT_POWERSETTINGCHANGE
+            s = ctypes.cast(setting, ctypes.POINTER(_PowerSetting)).contents
+            what = names.get(bytes(s.guid.d))
+            if what and s.size >= 4:
+                _power[what] = s.value
+        return 0
+    try:
+        register = ctypes.WinDLL("powrprof").PowerSettingRegisterNotification
+        register.argtypes = [ctypes.c_void_p, wt.DWORD, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+        fn = _ON_POWER(changed)
+        sub = _Subscribe(ctypes.cast(fn, ctypes.c_void_p).value, None)
+        ok = []
+        for guid in names:
+            g, handle = _GUID((ctypes.c_ubyte * 16)(*guid)), ctypes.c_void_p()
+            if register(ctypes.byref(g), 2, ctypes.byref(sub), ctypes.byref(handle)) == 0:  # DEVICE_NOTIFY_CALLBACK
+                ok.append(handle)
+        _watch.extend([fn, sub, *ok] if ok else [])
+        return bool(ok)
+    except (OSError, AttributeError):
+        return False
+
+
+class _PowerStatus(ctypes.Structure):  # SYSTEM_POWER_STATUS
+    _fields_ = [("ac", ctypes.c_byte), ("flag", ctypes.c_byte), ("percent", ctypes.c_byte), ("saver", ctypes.c_byte),
+                ("life", wt.DWORD), ("full", wt.DWORD)]
+
+
+def on_battery():
+    s = _PowerStatus()
+    return bool(ctypes.windll.kernel32.GetSystemPowerStatus(ctypes.byref(s))) and s.ac == 0
+
+
+class _LastInput(ctypes.Structure):  # LASTINPUTINFO
+    _fields_ = [("size", wt.UINT), ("tick", wt.DWORD)]
+
+
+def idle_seconds():
+    """How long since anyone touched the keyboard, mouse or touchpad."""
+    li = _LastInput(ctypes.sizeof(_LastInput), 0)
+    if not ctypes.windll.user32.GetLastInputInfo(ctypes.byref(li)):
+        return 0.0
+    return ((ctypes.windll.kernel32.GetTickCount() - li.tick) & 0xFFFFFFFF) / 1000
+
+
+def screen_is_off():
+    return _power["screen"] == 0
+
+
+def resting(choice="plugged"):
+    """Should the mic be closed now because the screen is off? (choice: one of SCREEN_OFF)"""
+    if not screen_is_off() or choice == "always":
+        return False
+    if idle_seconds() < 5:  # someone is using the PC, whatever Windows last said about the screen
+        return False
+    return choice == "never" or _power["lid"] == 0 or on_battery()
 
 
 if __name__ == "__main__":

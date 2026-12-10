@@ -38,6 +38,9 @@ import webbrowser
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+# numpy's maths library sets aside about 30 MB for every processor core, in each Python program: 480 MB here, twice
+# (Pluto and its supervisor). Pluto's sums are tiny, so one is plenty. Must be set before numpy is loaded.
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 import numpy as np  # noqa: E402
 
 import apps  # noqa: E402
@@ -249,7 +252,7 @@ def describe_offline(desktop, question="What is on my screen?"):
     try:
         ensure_ollama()
         shot, _, _ = desktop.capture(1024)
-        body = {"model": brain_model(), "stream": False, "think": False, "keep_alive": "60m",
+        body = {"model": brain_model(), "stream": False, "think": False, "keep_alive": brain_stay(),
                 "options": {"num_ctx": 4096, "num_predict": 110, "temperature": 0.4},
                 "messages": [{"role": "user", "content": f"This is the user's laptop screen. They say: '{question[:200]}'. "
                               "Answer about what is on the screen in two short, warm spoken sentences.", "images": [shot]}]}
@@ -305,9 +308,14 @@ def background_talk(text, answer=False):
 
 
 def near_miss(text):
-    """A short utterance that sounds a bit like 'Hey Pluto' (logged to help tune Pluto to your voice)."""
+    """A short utterance with a word close to 'Pluto' in it ('Hey Ploto', 'Hi Pluton'): that word, else ''. Only the word
+    goes in the log, to help tune Pluto to your voice: what's said near Pluto, but not to it, is never written down.
+    (9 Dec: the old check counted any short sentence with 'to' in it, so it logged 'I need to stop' and 'I love you too'.)"""
     words = re.findall(r"[a-z']+", text.lower())
-    return 0 < len(words) <= 5 and any(difflib.SequenceMatcher(None, w, "pluto").ratio() >= 0.45 for w in words)
+    if not 0 < len(words) <= 5:
+        return ""
+    tries = [w for w in words if len(w) >= 4] + [a + b for a, b in zip(words, words[1:])]  # 'plu to': two words in one
+    return next((w for w in tries if difflib.SequenceMatcher(None, w, "pluto").ratio() >= 0.7), "")
 
 
 def _ollama_up():
@@ -380,6 +388,12 @@ def convo_quiet():
     except (TypeError, ValueError):
         v = CONVO_QUIET
     return v if v in QUIET_CHOICES else CONVO_QUIET
+
+
+def screen_off():
+    """With the screen off, when does Pluto listen: 'plugged' (only when plugged in, lid open), 'always' or 'never'."""
+    v = settings().get("screen_off", "plugged")
+    return v if v in micguard.SCREEN_OFF else "plugged"
 
 
 LOG_DAYS = 7  # the log (what Pluto heard and did, for looking into problems) keeps a week (Settings > Privacy: 1 / 7 / 30)
@@ -479,19 +493,58 @@ def is_online():
     return _online["ok"]
 
 
+BLIP = 30  # seconds without internet before the offline brain is loaded ahead of your next question
+
+
+def brain_by_choice():
+    """You chose offline mode, or there's no Gemini key: the offline brain is Pluto's brain, internet or not."""
+    return settings().get("mode", "auto") == "offline" or not gemini_available()
+
+
+def offline_needed():
+    """Does Pluto rely on its offline brain right now?"""
+    return not _online["ok"] or brain_by_choice()
+
+
+def brain_stay():
+    """How long Ollama keeps the offline model in memory after this use. Loaded, it takes 4 to 6 GB, so it stays an hour
+    only while Pluto relies on it; otherwise (Google was busy for a moment) five minutes."""
+    return "60m" if offline_needed() else "5m"
+
+
+def rest_offline_brain():
+    """The internet's back: the offline model may leave memory in five minutes (not at once: it may drop again). Asked of
+    Ollama only if the model is loaded, with the same size of memory (num_ctx), or Ollama would load it afresh."""
+    try:
+        with urllib.request.urlopen(OLLAMA + "/api/ps", timeout=3) as r:
+            if brain_model() not in [m.get("name") for m in json.load(r).get("models", [])]:
+                return
+        body = {"model": brain_model(), "keep_alive": "5m", "options": {"num_ctx": 4096}}
+        req = urllib.request.Request(OLLAMA + "/api/generate", data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            r.read()
+    except (OSError, ValueError):
+        pass  # Ollama isn't running: nothing to free
+
+
 def watch_network(stop):
     """Background: keep is_online() current, and keep the offline brain loaded whenever Pluto relies on it (no
     internet, offline mode, or no Gemini key), so it answers in seconds instead of first loading for ~15 s."""
     _online["watching"] = True
-    warmed, first = 0.0, True
+    warmed, first, down_at = 0.0, True, 0.0
     while True:
         _set_online(_probe())
-        needed = not _online["ok"] or settings().get("mode", "auto") == "offline" or not gemini_available()
+        # An internet blip of a few seconds (the Wi-Fi reconnecting after sleep) doesn't load a 4-6 GB model
+        was_down, down_at = bool(down_at), 0.0 if _online["ok"] else down_at or time.time()
+        needed = offline_needed() and (not down_at or time.time() - down_at > BLIP or brain_by_choice())
         if first:  # start the offline brain's server now (not the model: that's only loaded when needed), so a task
             first = False  # that loses the internet later doesn't first wait ~10 s for Ollama to start
             if not needed:
                 ensure_ollama()
         if not needed:
+            if warmed or (was_down and not down_at):  # the internet is back
+                rest_offline_brain()
             warmed = 0.0
         elif time.time() - warmed > 25 * 60:
             warm_offline_brain()
@@ -771,6 +824,8 @@ PROMISE = re.compile(r"\b(let me|i'll|i will|i'm going to|i am going to|give me 
 
 
 def remember(question, answer):
+    if NOT_FOR_ME.search(answer or ""):
+        return  # talk nearby, not a question for Pluto: not kept, so it doesn't go along with your next question
     HISTORY.append(("user", question))
     HISTORY.append(("model", answer))
 
@@ -965,7 +1020,7 @@ def warm_offline_brain():
     try:
         if not ensure_ollama():
             return
-        body = {"model": brain_model(), "stream": False, "think": False, "keep_alive": "60m",
+        body = {"model": brain_model(), "stream": False, "think": False, "keep_alive": brain_stay(),
                 "options": {"num_ctx": 4096, "num_predict": 1},
                 "messages": [{"role": "system", "content": brain_system_offline()}, {"role": "user", "content": "Hi"}]}
         req = urllib.request.Request(OLLAMA + "/api/chat", data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
@@ -983,7 +1038,7 @@ def ask_qwen(question, hard=False):
         return "[sympathetic] Sorry, I can't answer that without the internet: my offline brain isn't set up on this laptop."
     msgs = [{"role": "system", "content": brain_system_offline(hard)}]
     msgs += [{"role": "assistant" if r == "model" else "user", "content": t} for r, t in HISTORY]
-    body = {"model": brain_model(), "stream": False, "think": False, "keep_alive": "60m",
+    body = {"model": brain_model(), "stream": False, "think": False, "keep_alive": brain_stay(),
             "options": {"temperature": 0.3, "num_ctx": 4096, "num_predict": 220 if hard else 120},
             "messages": msgs + [{"role": "user", "content": question}]}
     req = urllib.request.Request(OLLAMA + "/api/chat", data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
@@ -1148,6 +1203,7 @@ class Pluto:
     bg_streak, since_wake, utt_secs = 0, 0, 0.0  # defaults (set per conversation; see __init__)
     # the mic: chunks from the stream now open, tries that failed in a row, silent now, any sound at all since start
     mic_chunks, mic_fails, mic_silent, mic_heard, device = 0, 0, False, False, None
+    mic_muted, resting = False, False  # muted in Windows; closed because the screen is off (see _resting)
     timers = None  # timers, alarms and reminders (timers.py), started once Pluto is ready
     # the last few things Pluto said aloud, with when ({text, start, end}), and when the last thing heard was caught
     said_lines, utt_end = None, 0.0
@@ -1247,6 +1303,8 @@ class Pluto:
         import voice
         self.voice = voice
         self.device = mic or self._find_mic()
+        quick.mic_name = lambda: self.device or ""  # for "mute my mic"
+        micguard.watch_power()  # when the screen goes off or on
         self.wake_ears = voice.Ears("base.en", threads=2, prompt="Hey Pluto.")
         # Commands: large-v3-turbo on the graphics card when there is one (accurate, ~0.5 s), else small.en on the CPU
         self.ears = voice.Ears("small.en", threads=4, prompt=f"Hey Pluto. {voice.APP_WORDS}.", gpu=settings().get("gpu_ears", True))
@@ -1273,6 +1331,7 @@ class Pluto:
         import local_agent
         self.local_agent = local_agent.LocalAgent(**hooks)  # no internet or no key: the model on this laptop does tasks
         self.local_agent.model, self.local_agent.ensure_ollama = brain_model, ensure_ollama
+        self.local_agent.stay = brain_stay
         self.web_agent.fallback = self.desk_agent.fallback = self.local_agent  # the internet drops mid-task: carry on offline
         agent_mod.ON_OFFLINE, agent_mod.ON_KEY_REFUSED = mark_offline, mark_key_refused
         threading.Thread(target=watch_network, args=(self.quit,), daemon=True).start()
@@ -1288,7 +1347,9 @@ class Pluto:
         log("ready", f"mic={self.device or 'none'}")
         self.ready_at = time.time()
         self.timers = timers.Timers().start(self._timer_due, self.quit)  # (ones missed while Pluto was off are said now)
-        if self.device:
+        if self.device and self._check_mute():
+            self.ui.show("hello", f"{NAME} is on, but your microphone is muted")
+        elif self.device:
             self.ui.show("hello", f"{NAME} is on. Say 'Hey {NAME}'")  # start-up glow animation
         else:
             self.ui.show("hello", f"{NAME} is on, but there's no microphone")
@@ -1300,6 +1361,31 @@ class Pluto:
             self.mic_told = True
             self.voice.toast(f"{NAME} can't find a microphone", "Plug one in, or switch it on in Windows Settings › Privacy & "
                              f"security › Microphone. Meanwhile you can type to {NAME} in {NAME} Control.")
+
+    def _check_mute(self):
+        """Is the mic muted in Windows (its key on the keyboard, or Settings)? Looked at every few seconds while listening:
+        a muted Pluto only looked deaf (9 Dec: four hours, with nothing said about it). It's never unmuted unasked."""
+        muted = bool(self.device and quick.mic_muted(self.device))
+        if muted != self.mic_muted:
+            self.mic_muted = muted
+            log("mic is muted in Windows" if muted else "mic is no longer muted")
+        return muted
+
+    def _say_muted(self):
+        """You want to talk (the hotkey, the Talk button), but the mic is muted: say so, instead of listening to nothing."""
+        self.convo, self.mode = False, "wake"
+        self.ui.show("speaking", "Your microphone is muted")
+        self.say("[sympathetic] Your microphone is muted, so I can't hear you. Press the mic key on your keyboard to unmute it.")
+        self.ui.hide(after=1.5)
+
+    def _resting(self):
+        """Should the mic be closed because the screen is off (on battery, or the lid is shut; Settings)? An open mic keeps
+        the laptop awake, so not while a task runs, or a timer or alarm is due in the next hours: they need it awake."""
+        if not micguard.screen_is_off() or not micguard.resting(screen_off()):
+            return False
+        if self._busy_agent() or self.pending is not None or (self.mouth and self.mouth.playing):
+            return False
+        return not (self.timers and any(x["due"] < time.time() + 12 * 3600 for x in self.timers.pending()))
 
     # ---- speaking ----
     def say(self, text, record=True):
@@ -1439,6 +1525,17 @@ class Pluto:
                 log("resumed after", self.paused_for)
                 self.voice.toast(f"{NAME} is listening again", f"Say 'Hey {NAME}'.")
                 self.paused_for = None
+            if self._resting():
+                if not self.resting:
+                    self.resting = True
+                    log("mic closed: the screen is off")
+                    if self.convo:
+                        self.end_convo("")
+                self.quit.wait(0.5)
+                continue
+            if self.resting:
+                self.resting = False
+                log("mic open again: the screen is on")
             if not self.device:  # no microphone (yet): look again every 15 s, someone may plug one in
                 self.device = self._find_mic(quiet=True)
                 if not self.device:
@@ -1475,6 +1572,7 @@ class Pluto:
         stream.start()
         last_check, last_sound, last_beat, peak, talking, loud = 0.0, time.time(), time.time(), 0.0, False, 0
         mic_look = time.time()  # when Pluto last looked whether the mic you picked is plugged in again
+        mute_look = 0.0  # ...and whether the mic is muted in Windows
         guess = None  # Whisper's early go at a command while you pause (used if you don't say more)
         behind = False  # the loop fell more than 10 s behind the mic (logged once, so a stall shows in the log)
         try:
@@ -1496,7 +1594,7 @@ class Pluto:
                     last_sound, self.mic_silent = now, False
                     self.mic_heard = True
                 peak = max(peak, lvl)
-                if now - last_sound > 20:  # pure digital silence for 20 s: the device hung (sleep, unplug), or is muted
+                if now - last_sound > 20 and not self.mic_muted:  # pure digital silence for 20 s: the device hung (sleep, unplug), or is muted
                     if not self.mic_silent:  # once, not every 20 s while it's muted
                         self.mic_silent = True
                         log("mic is silent: reopening")
@@ -1516,6 +1614,11 @@ class Pluto:
                     last_check = now
                     if micguard.users():
                         return  # a call started: close the mic now
+                    if now - mute_look > 3:
+                        mute_look = now
+                        self._check_mute()
+                    if self._resting():
+                        return  # the screen went off: close the mic, so the laptop can sleep
                     if self.device != stream.device:
                         return  # you picked another mic in the mic check: reopen with that one
                     if now - mic_look > 60 and not seg.active:
@@ -1534,6 +1637,9 @@ class Pluto:
                 if self.wake_now.is_set():
                     self.wake_now.clear()
                     seg.reset()
+                    if self._check_mute():
+                        threading.Thread(target=self._say_muted, daemon=True).start()
+                        continue
                     self.mode, self.deadline, self.convo = "command", time.time() + 8, True
                     self.since_wake, self.bg_streak = 0, 0
                     self.ui.show("listening")
@@ -1655,10 +1761,11 @@ class Pluto:
         heard = self.wake_ears.text(audio[:16000 * 4] if secs > 6 else audio)  # "Hey Pluto" comes first
         cmd = wake_split(heard)
         if cmd is None:
-            if near_miss(heard):
-                log("near miss (not woken):", heard)  # helps tune Pluto to your voice
+            close = near_miss(heard)
+            if close:
+                log("near miss (not woken):", close)  # helps tune Pluto to your voice
             if time.time() < getattr(self, "mic_check_until", 0.0) and heard.strip():
-                self.heard(heard, "almost woke up (say \"Hey Pluto\" a bit more clearly)" if near_miss(heard)
+                self.heard(heard, "almost woke up (say \"Hey Pluto\" a bit more clearly)" if close
                            else "not for Pluto (no \"Hey Pluto\")")
             return
         self.stats["wakes"] += 1
@@ -1691,7 +1798,7 @@ class Pluto:
         """Talk that wasn't for Pluto (a film, TV or people nearby): not answered, and it doesn't keep the conversation
         open. A few such lines in a row end the conversation quietly (8 Dec night: a film kept one going for half an
         hour while Pluto chatted back to it)."""
-        log(f"background talk: not answered ({why}) |", text[:160])
+        log(f"background talk: not answered ({why}) | {len(text.split())} words")  # never the words: they weren't for Pluto
         self.heard(text, f"background talk ({why}): not answered")
         self._background_line()
 
@@ -1729,7 +1836,7 @@ class Pluto:
                 self.heard(text or "(sound, no words)", "no words: ignored")
             return
         if not_english(text):  # mostly another language: talk nearby, not a command (Pluto would only guess at it)
-            log("not English, not acted on:", text)
+            log(f"not English, not acted on: {len(text.split())} words")
             self.heard(text, "another language: not acted on")
             self._background_line()
             return
@@ -1774,7 +1881,7 @@ class Pluto:
         self.mic_check_until = time.time() + 4
         return {"device": getattr(self, "device", "") or "", "level": round(getattr(self, "meter", 0.0), 5),
                 "noise": round(getattr(self, "meter_noise", 0.0), 5), "trigger": round(getattr(self, "meter_trigger", 0.0), 5),
-                "paused_for": self.paused_for or "", "listening": self.mode == "command" or self.convo,
+                "paused_for": self.paused_for or "", "muted": self.mic_muted, "listening": self.mode == "command" or self.convo,
                 "heard": list(getattr(self, "heard_log", []))[-8:]}
 
     def _run(self, text, addressed=False):
@@ -1975,6 +2082,7 @@ class Pluto:
                 if NOT_FOR_ME.search(reply or ""):  # the brain judged it talk nearby (a film, TV, other people)
                     if not quiet and not addressed and not re.search(rf"\b{PLUTO}\b", text.lower()):
                         self._background(text, "the brain heard it wasn't for Pluto")
+                        self.history.unsay(text)
                         return
                     reply = NOT_FOR_ME.sub(" ", reply).strip() or random.choice(SORRY)  # you spoke to Pluto: ask again
                 spoken = not quiet
@@ -2138,12 +2246,34 @@ def install_crash_log():
     sys.excepthook = on_main
 
 
+_locks = []  # held until this program ends
+
+
+def only_one(port):
+    """Is this the only one running? A local port is the lock. If Windows keeps that port for itself (Hyper-V, WSL and
+    Docker reserve blocks of ports, different ones after each restart), binding it fails although no Pluto is on, and
+    Pluto would never start: then a named lock does it instead."""
+    s = socket.socket()
+    try:
+        s.bind(("127.0.0.1", port))
+        _locks.append(s)
+        return True
+    except OSError as e:
+        s.close()
+        if getattr(e, "winerror", None) != 10013:  # in use: another Pluto has it
+            return False
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateMutexW.restype, k32.CreateMutexW.argtypes = wt.HANDLE, [ctypes.c_void_p, wt.BOOL, wt.LPCWSTR]
+    handle = k32.CreateMutexW(None, False, f"Local\\Pluto-{port}")
+    if not handle or ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+        return False
+    _locks.append(handle)
+    return True
+
+
 def supervise(args):
     """Keep Pluto running: restart after a crash, stop only when Pluto exits normally (terminate)."""
-    lock = socket.socket()
-    try:
-        lock.bind(("127.0.0.1", 47812))
-    except OSError:  # Pluto is already on (started again from its shortcut): say so, rather than nothing at all
+    if not only_one(47812):  # Pluto is already on (started again from its shortcut): say so, rather than nothing at all
         voice.toast(f"{NAME} is already on", f"Say 'Hey {NAME}', or open {NAME} Control to type to it.")
         return
     exe, quick_fails = sys.executable, 0
@@ -2173,10 +2303,7 @@ def main():
     if a.supervise:
         supervise(["--delay", str(a.delay)] if a.delay else [])
         return
-    lock = socket.socket()
-    try:
-        lock.bind(("127.0.0.1", 47811))  # only one Pluto at a time
-    except OSError:
+    if not only_one(47811):  # only one Pluto at a time
         sys.exit(4)
     log("starting")
     install_crash_log()

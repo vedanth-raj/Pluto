@@ -52,11 +52,11 @@ A calm place to type or talk, watch tasks happen in plain words, stop anything w
 ## How it works
 
 1. **Download** [`PlutoSetup.exe`](https://github.com/vedanth-raj/Pluto/releases/latest/download/PlutoSetup.exe). One small file, no account.
-2. **Double-click it.** Setup checks your RAM, graphics card and disk, installs what's missing (Python 3.12, ffmpeg and Ollama, through winget), downloads the voice and speech models, picks the best offline AI model for your hardware, and adds **Pluto** and **Pluto Control** to your desktop.
+2. **Double-click it.** Setup checks your RAM, graphics card and disk, installs what's missing (Python 3.12, ffmpeg, Ollama and the Microsoft Visual C++ runtime, through winget), downloads the voice and speech models, picks the best offline AI model for your hardware, and adds **Pluto** and **Pluto Control** to your desktop.
 3. **Say "Hey Pluto".** Or open Pluto Control and type. For online answers and tasks, paste a free [Gemini key](https://aistudio.google.com/apikey) into the **Connect** card that Pluto Control shows after install (or Settings > Brain any time). Pluto checks the key with Google before saving it, and it stays on your PC.
-4. **Updates.** Pluto Control shows when a new version is out (Settings > About > Check for updates).
+4. **Updates.** Pluto Control shows when a new version is out (Settings > About > Check for updates). From 1.2.4 on, **Update now** downloads it, checks that it's exactly the file published here, and opens the installer. Your name, key, settings and history stay.
 
-> Windows may say *"Windows protected your PC"* because Pluto isn't code-signed yet. Click **More info**, then **Run anyway**. Setup installs only into your own user folder (`%LOCALAPPDATA%\Pluto`).
+> Windows may say *"Windows protected your PC"* because Pluto isn't code-signed yet. Click **More info**, then **Run anyway**. Pluto itself goes into your own user folder (`%LOCALAPPDATA%\Pluto`). Windows may ask for permission if a part Pluto needs, such as the Microsoft Visual C++ runtime, isn't on your PC yet.
 
 | Your PC | Offline model |
 |---|---|
@@ -109,12 +109,20 @@ Run from source with Python 3.12 and the packages in `installer/requirements.txt
 | `control.py`, `control.html` | Pluto Control, served only on `127.0.0.1` with a secret token |
 | `overlay.py` | The glowing screen edge and the "Ask Pluto" bar |
 | `sessions.py` | Conversation history (local files) |
-| `micguard.py` | Closes the mic while another app uses it |
+| `micguard.py` | Closes the mic while another app uses it, and while the screen is off if you like |
 | `timers.py` | Timers, alarms and reminders (kept on your PC, so they ring after a restart) |
 | `fastjobs.py`, `chatsend.py`, `ocr.py` | Fast built-in jobs: Gmail clean-ups and reads, WhatsApp sends checked on screen (Windows OCR) |
 | `report.py` | Report a problem: a short log summary with names, emails and numbers removed; nothing is sent |
 | `pluto-bridge-extension/` | Optional Chrome extension so tasks run in your own Chrome |
 | `installer/` | Setup, uninstall, requirements |
+
+## What's new in 1.2.4
+
+- **Works on more PCs:** Windows user names with letters like é or राज, PCs without the Microsoft Visual C++ runtime (setup installs it), PCs whose Python is 32-bit or ARM, and PCs where Hyper-V, WSL or Docker keeps Pluto's port for itself.
+- **Update now** in Pluto Control: from this version on, it downloads the next version, checks that it's exactly the file published here, and opens its installer.
+- **Muted microphone?** Pluto tells you instead of staying silent.
+- **More private:** talk that Pluto recognises as not meant for it isn't written to its log or kept in your History.
+- **Lighter:** about 1 GB less memory reserved, and the mic closes when the lid is shut, or on battery with the screen off, so a laptop can go to sleep.
 
 ## What's new in 1.2.3
 

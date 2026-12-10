@@ -116,6 +116,8 @@ def summary(lines):
             c["No microphone found"] += 1
         elif "the microphone won't open" in low:
             c["The microphone wouldn't open"] += 1
+        elif "mic is muted" in low:
+            c["The microphone was muted in Windows"] += 1
         elif "mic is silent" in low:
             c["The microphone sent only silence (muted?)"] += 1
         elif "start-up failed" in low:

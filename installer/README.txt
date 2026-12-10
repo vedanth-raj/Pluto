@@ -52,7 +52,8 @@ Setup checks your RAM, graphics card and free disk space, then downloads the bes
 If the disk is too full it picks a smaller one. You can change it later in Pluto Control > Settings: the new
 one downloads in the background, and Pluto switches to it when it's ready.
 
-It installs what is missing with winget (all free): Python 3.12, ffmpeg and Ollama.
+It installs what is missing with winget (all free): Python 3.12, ffmpeg, Ollama and the Microsoft Visual C++ runtime
+(for that last one, Windows may ask for your permission).
 Pluto itself goes into %LOCALAPPDATA%\Pluto. It adds "Pluto" and "Pluto Control" to your Desktop.
 
 You need: Windows 10 or 11 (64-bit), a microphone, internet during setup, and about 5-10 GB free.
