@@ -52,7 +52,10 @@ async function handle(m) {
   throw new Error('unknown op ' + m.op);
 }
 
-chrome.debugger.onDetach.addListener((src) => attached.delete(src.tabId));   // you clicked "Cancel" on the bar: Pluto lets go
+chrome.debugger.onDetach.addListener((src, why) => {
+  attached.delete(src.tabId);
+  if (why === 'canceled_by_user') ours.delete(src.tabId);   // you clicked "Cancel" on the bar: Pluto lets go, for good
+});
 chrome.tabs.onRemoved.addListener((tabId) => { attached.delete(tabId); ours.delete(tabId); });
 chrome.alarms.get('pluto', (a) => { if (!a) chrome.alarms.create('pluto', { periodInMinutes: 0.5 }); });
 chrome.alarms.onAlarm.addListener(connect);   // wake up every 30 s and reconnect if Pluto restarted

@@ -96,8 +96,12 @@ BUILD_BLOCK = re.compile(
     r"cmdkey|get-credential|lsass|mimikatz|schtasks|register-scheduledtask|new-service|login data|cookies|local state|"
     r"\.ssh|id_rsa|gemini_key|control_token|hklm:|hkey_local_machine|stop-computer|restart-computer|shutdown", re.I)
 PUBLISH = re.compile(r"\b(vercel|netlify|surge|firebase\s+deploy|gh\s+(repo|release|pages|api)|git\s+push|npm\s+publish|"
-                     r"twine\s+upload|docker\s+push)\b", re.I)
-OUTSIDE = re.compile(r"(^|[\s'\"=(])([a-z]:[\\/]|~[\\/]|\$home|\$env:|\.\.[\\/]|\\\\)", re.I)
+                     r"twine\s+upload|docker\s+push|aws\s|gh-pages|ngrok|cloudflared|localtunnel|wrangler|flyctl|heroku|ssh\s|scp\s|git\b[^|;&]*\bpush)\b|"
+                     r"\b(?:aws|ssh|scp)\s", re.I)
+OUTSIDE = re.compile(r"(^|[\s'\"=(,:])([a-z]:([\\/]|\s|;|$)|~(?!\w)|\.\.(?![\w.])|[\\/](?=\s|;|$)|\$home|\$env:|\\\\)|\[environment\]|getfolderpath|"
+                     r"\b(cd|set-location|sl|pushd)\s+[\\/]|\b(taskkill|stop-process|spps)\b", re.I)
+# Never published along with a project
+KEEP_HOME = [".env", ".env.*", "!.env.example", "*.pem", "*.key", ".venv/", "venv/", "node_modules/", "__pycache__/", ".pluto/"]
 
 
 def build_risk(cmd):
@@ -291,15 +295,10 @@ class Builder(A.Agent):
 
     def _shell(self, cmd, timeout):
         env = dict(os.environ, CI="1", npm_config_yes="true", PYTHONIOENCODING="utf-8")
-        try:
-            r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command",
-                                "[Console]::OutputEncoding=[Text.Encoding]::UTF8; " + cmd], cwd=self.project, env=env,
-                               capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout,
-                               creationflags=NOWIN)
-        except subprocess.TimeoutExpired:
-            return {"error": f"took longer than {timeout} s and was stopped (use start_server for servers)"}
-        out = (r.stdout or "").strip() + (("\nERRORS:\n" + r.stderr.strip()) if (r.stderr or "").strip() else "")
-        return {"exit_code": r.returncode, "output": out[-4000:] or "(no output)"}
+        r = desktop.run_powershell(cmd, timeout, cancel=self.cancel, cwd=self.project, env=env)
+        if "longer than" in r.get("error", ""):
+            r["error"] += " (use start_server for servers)"
+        return r
 
     def _start_server(self, cmd, url):
         if not cmd or build_risk(cmd) != "run":
@@ -351,9 +350,16 @@ class Builder(A.Agent):
     def _deploy(self, method):
         name = os.path.basename(self.project)
         where = "Vercel" if method == "vercel" else "GitHub Pages"
-        if not self._confirm(f"It's ready to publish. Should I put {name} on the internet with {where}? "
+        if not self._confirm_or_go(f"It's ready to publish. Should I put {name} on the internet with {where}? "
                              "Anyone with the link will be able to see it."):
             return desktop.NO
+        for ignore in (".gitignore", ".vercelignore"):  # keys and passwords (.env) never go along, nor the bulky folders
+            p = os.path.join(self.project, ignore)
+            had = open(p, encoding="utf-8", errors="replace").read().splitlines() if os.path.exists(p) else []
+            more = [x for x in KEEP_HOME if x not in had]
+            if more:
+                with open(p, "a", encoding="utf-8") as f:
+                    f.write(("\n" if had else "") + "\n".join(more) + "\n")
         if method == "vercel":
             if not shutil.which("vercel"):
                 return {"error": "the Vercel CLI isn't installed. Use github-pages, or ask the user"}
@@ -364,7 +370,11 @@ class Builder(A.Agent):
             return r
         if not shutil.which("gh"):
             return {"error": "the GitHub CLI isn't installed"}
-        steps = ["if (-not (Test-Path .git)) { git init -b main }", "git add -A", "git commit -m \"Publish\" --allow-empty",
+        self._shell("if (-not (Test-Path .git)) { git init -b main }; git rm -r -q --cached --ignore-unmatch .env .venv venv node_modules .pluto; git add -A", 180)
+        secret = [x for x in self._shell("git ls-files", 60).get("output", "").splitlines() if re.search(r"(^|/)\.env($|\.(?!example|sample))|\.(pem|key|pfx)$", x.strip(), re.I)]
+        if secret:
+            return {"error": f"refused: {secret[0]} would be made public, and it holds keys or passwords. Take it out of git first"}
+        steps = ["git commit -m \"Publish\" --allow-empty",
                  f"gh repo create {name} --public --source . --push",
                  f"gh api -X POST repos/{{owner}}/{name}/pages -f \"source[branch]=main\" -f \"source[path]=/\""]
         out = []

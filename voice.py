@@ -4,6 +4,7 @@ Recording stops by itself after you stop talking, and drops immediately if a cal
 it turns itself down, checks it is really you (not its own voice from the speakers), and stops to listen.
 """
 import collections
+import difflib
 import glob
 import json
 import os
@@ -20,6 +21,7 @@ import winsound
 import numpy as np
 
 import micguard
+import tongues
 
 os.environ.setdefault("HF_HUB_OFFLINE", "1")  # speech models are already on disk: never contact the internet
 
@@ -242,10 +244,29 @@ def gpu_ok():
     return True
 
 
+def names_in(text, most=8):
+    """The names in what Pluto just said ('It's cold in Chhattisgarh. Shall I tell Mom?' -> ['Chhattisgarh', 'Mom']): hints
+    for hearing your reply. Only names, never the sentence: Whisper, unsure of a sound, can repeat its hint as if it had
+    heard it. (10 Dec: Pluto's own 'Hey! What's up?' came back that way from Hindi talk nearby, and Pluto answered it.)"""
+    out, run, start = [], [], True  # run: the words of the name being read; start: at the first word of a sentence
+    for tok in (text or "").split() + ["."]:
+        w = re.sub(r"^\W+|\W+$|['’]s\W*$", "", tok)
+        inner = re.search(r"[a-z][A-Z]|^[A-Z]{2,}", w)  # WhatsApp, STME: a name even as the first word
+        name = w[:1].isupper() and (inner or not start) and w != "OK" and not re.match(r"I(?:['’]|$)", w)
+        if name:
+            run.append(w)
+        if run and (not name or re.search(r"[.!?:,;…]\W*$", tok)):
+            whole, run = " ".join(run), []
+            if whole.lower() not in [x.lower() for x in out]:
+                out.append(whole)
+        start = bool(re.search(r"[.!?:…]\W*$", tok)) or (start and not w)
+    return out[-most:]
+
+
 class Ears:
     """Speech to text (faster-whisper). gpu=True: the big, accurate large-v3-turbo on the graphics card when there is
-    one (about 0.5 s a command), else small.en on the CPU. Quiet audio is brought up, and app names plus what Pluto
-    just said are given as hints, so 'Claude' is not heard as 'cloud'."""
+    one (about 0.5 s a command), else small.en on the CPU. Quiet audio is brought up, and app names plus the names in
+    what Pluto just said are given as hints, so 'Claude' is not heard as 'cloud'."""
 
     def __init__(self, model="small.en", threads=4, prompt="Open WhatsApp. Open Telegram. Search Google for.", gpu=False):
         from faster_whisper import WhisperModel
@@ -263,19 +284,24 @@ class Ears:
             self.model = WhisperModel(model, device="cpu", compute_type="int8", cpu_threads=threads)
             self.beam = 5 if gpu else 1  # commands: careful (beam search); the always-on wake check: fast
 
-    def hear(self, audio, context=""):
-        """-> (text, sure). sure=False when Whisper itself was unsure (mumbling, noise, someone far away)."""
+    def hear(self, audio, context="", lang="en"):
+        """-> (text, sure). sure=False when Whisper itself was unsure (mumbling, noise, someone far away). lang: 'hi' or
+        'te' to hear it as Hindi or Telugu."""
         if not len(audio):
             return "", False
         peak = float(np.abs(audio).max())
         if 0 < peak < 0.3:
             audio = audio * (0.5 / peak)  # this laptop's mic is quiet: bring the voice up
-        prompt = (self.prompt + (" " + context[-200:] if context else "")).strip()
+        names = names_in(context)
+        prompt = (self.prompt + (f" {', '.join(names)}." if names else "")).strip()
+        other = () if lang == "en" else (lang,)
+        if other:
+            prompt = tongues.HINTS[lang]
         with self.lock:  # one at a time: an early guess (made while you pause) and a final hearing never overlap
             try:
-                segs = self._transcribe(audio, prompt)
+                segs = self._transcribe(audio, prompt, *other)
             except Exception as e:
-                if self.device != "cuda":
+                if self.device != "cuda" or other:  # (the CPU's model knows only English)
                     raise
                 # The graphics card failed (out of memory while a game runs, its driver reset after sleep...): every
                 # command would fail from now on. Carry on with the CPU model instead, and hear this one again.
@@ -294,13 +320,41 @@ class Ears:
         sure = lp > -1.0 and all(s.compression_ratio < 2.4 for s in segs) and not (max(s.no_speech_prob for s in segs) > 0.7 and lp < -0.6)
         return text, sure
 
-    def _transcribe(self, audio, prompt):
-        segs, _ = self.model.transcribe(audio, language="en", beam_size=self.beam, vad_filter=True,
+    def _transcribe(self, audio, prompt, lang="en"):
+        segs, _ = self.model.transcribe(audio, language=lang, beam_size=self.beam, vad_filter=True,
                                         initial_prompt=prompt, condition_on_previous_text=False)
         return list(segs)
 
     def text(self, audio, context=""):
         return self.hear(audio, context)[0]
+
+    def english(self, audio):
+        """How sure Whisper is that this is English: 0 to 1. 1.0 when it can't tell (the CPU's model knows only English)."""
+        return float(self.languages(audio).get("en", 1.0))
+
+    def which(self, audio, langs):
+        """Which language is this? 'en', one of langs ('hi', 'te'), or '' for some other one. 'en' when it can't tell."""
+        probs = self.languages(audio)
+        return tongues.choose(probs, langs) if probs else "en"
+
+    @property
+    def multilingual(self):
+        """Can it hear other languages at all? (The CPU's model knows only English.)"""
+        return bool(getattr(getattr(self.model, "model", None), "is_multilingual", False))
+
+    def languages(self, audio):
+        """How likely each language is: {'en': 0.9, 'hi': 0.05, ...}; {} when it can't tell."""
+        if not self.multilingual:
+            return {}
+        peak = float(np.abs(audio).max()) if len(audio) else 0.0
+        if not peak:
+            return {}
+        try:
+            with self.lock:
+                _, _, probs = self.model.detect_language(audio * (0.5 / peak) if peak < 0.3 else audio, vad_filter=True)
+            return {k: float(v) for k, v in dict(probs or []).items()}
+        except Exception:
+            return {}  # no speech in it, or the graphics card failed (hear() deals with that)
 
 
 # ---- Feelings: Pluto's voice follows the mood of what it says ----
@@ -318,6 +372,7 @@ EMOTIONS = {
     "sympathetic": ({"af_heart": 0.7, "af_nicole": 0.3}, 0.93, 0.97),
     "sad": ({"af_heart": 0.65, "af_nicole": 0.35}, 0.90, 0.96),
 }
+INDIAN = {"hf_alpha": 1.0}  # the voice for Hindi and Telugu (each mood's speed and pitch still count)
 MOOD_ALIAS = {"neutral": "warm", "friendly": "warm", "kind": "warm", "cheerful": "happy", "glad": "happy", "proud": "happy",
               "enthusiastic": "excited", "thrilled": "excited", "funny": "playful", "teasing": "playful", "amazed": "surprised",
               "shocked": "surprised", "thoughtful": "calm", "relaxed": "calm", "reassuring": "calm", "concerned": "serious",
@@ -370,7 +425,7 @@ def feelings(text):
 def sentences(text):
     """Split for speaking one sentence at a time (Pluto starts sooner). Tiny bits like 'Oh!' stay with a neighbour."""
     out = []
-    for s in re.split(r"(?<=[.!?])\s+", text.strip()):
+    for s in re.split(r"(?<=[.!?।])\s+", text.strip()):  # (। ends a Hindi sentence)
         if out and (len(out[-1]) < 12 or len(s) < 6):
             out[-1] += " " + s
         elif s:
@@ -378,8 +433,18 @@ def sentences(text):
     return out
 
 
+def quick_start(parts):
+    """[(mood, sentence), ...] with a long first sentence cut at an early comma, so Pluto starts speaking sooner: making
+    'The moon is drifting away from us, about four centimetres a year.' takes 1.3 s, its first half 0.7 s."""
+    if not parts:
+        return parts
+    mood, s = parts[0]
+    m = re.match(r"((?:\S+\s+){2,8}?\S+[,;:])\s+(\S.{12,})$", s)
+    return [(mood, m.group(1)), (mood, m.group(2))] + parts[1:] if m else parts
+
+
 def _words(s):
-    return re.findall(r"[a-z']+", (s or "").lower())
+    return re.findall(r"[a-z'ऀ-ॣఀ-౿]+", (s or "").lower())
 
 
 HUSH = re.compile(r"\b(stop|wait|hold on|hang on|pause|shut up|be quiet|quiet|enough|one sec(?:ond)?|stop talking|no no)\b")
@@ -387,10 +452,27 @@ BACKCHANNEL = re.compile(r"^(?:yeah|yes|yep|yup|ok|okay|right|sure|mm ?hmm|uh ?h
                          r"all right|oh|ah|wow|true|exactly)(?: (?:yeah|yes|okay|ok|right|sure|nice))?$")
 
 
+def like_spoken(heard, spoken):
+    """Hindi or Telugu: is this Pluto's own line heard back? Compared by sound, since the same line is spelled a little
+    differently each time it's heard."""
+    a, b = tongues.rough(heard).replace(" ", ""), tongues.rough(spoken).replace(" ", "")
+    if len(a) < 4:
+        return a in b
+    same = sum(m.size for m in difflib.SequenceMatcher(None, a, b, autojunk=False).get_matching_blocks() if m.size >= 3)
+    return same >= 0.55 * len(a)
+
+
 def barge_verdict(heard, spoken):
     """What the mic caught while Pluto talked: 'talk' (you want to say something), 'stop' ('stop', 'wait'...),
     'ignore' (a short 'mm-hm' or 'yeah') or 'echo' (Pluto's own voice from the speakers, or nothing)."""
     w = _words(heard)
+    lang = tongues.script(spoken)
+    if lang and w:
+        if HUSH.search(" ".join(w)) or tongues.quick(heard, tongues.script(heard) or lang) in ("stop", "pause", "mute"):
+            return "stop"
+        if like_spoken(heard, spoken):
+            return "echo"
+        return "ignore" if tongues.yes_no(heard) == "yes" else "talk"
     if not w or " ".join(w) in ("you", "thank you", "the", "a", "i", "uh", "um"):
         return "echo"
     sw = _words(spoken)
@@ -471,7 +553,7 @@ class Mouth:
     def style(self, mood):
         if mood not in self.styles:
             try:
-                mix = EMOTIONS[mood][0]
+                mix = INDIAN if mood == "indian" else EMOTIONS[mood][0]
                 self.styles[mood] = sum(w * self.tts.get_voice_style(v) for v, w in mix.items()).astype(np.float32)
             except Exception:
                 self.styles[mood] = self.voice
@@ -502,7 +584,12 @@ class Mouth:
     def _render(self, text, mood):
         _, speed, pitch = EMOTIONS.get(mood, EMOTIONS["warm"])
         # Higher or lower voice at the same pace: make it a little slower/faster, then play it back faster/slower.
-        x, sr = self.tts.create(speakable(text)[:500], voice=self.style(mood), speed=speed * self.speed / pitch, lang="en-us")
+        lang = tongues.script(text)
+        if lang:  # Hindi or Telugu: Kokoro's Hindi voice, with that language's sounds (measured: both understood exactly)
+            said = tongues.phonemes(self.tts.tokenizer, speakable(text)[:400], lang)
+            x, sr = self.tts.create(said, voice=self.style("indian"), speed=speed * self.speed / pitch, lang=lang, is_phonemes=True)
+        else:
+            x, sr = self.tts.create(speakable(text)[:500], voice=self.style(mood), speed=speed * self.speed / pitch, lang="en-us")
         x = np.asarray(x, np.float32)
         step = pitch * sr / self.RATE
         if len(x) > 1 and abs(step - 1) > 0.003:
@@ -523,7 +610,7 @@ class Mouth:
             try:
                 if self.can_interrupt:
                     try:
-                        return self._stream(parts)
+                        return self._stream(quick_start(parts))
                     except Exception:
                         if self.stop_ev.is_set():
                             return False  # stopped while the sound device was failing: stay quiet

@@ -8,6 +8,7 @@ It can also run PowerShell (anything that changes something needs your spoken ye
 files, folders, websites and Settings pages directly.
 """
 import base64
+import contextlib
 import ctypes
 import ctypes.wintypes as wt
 import json
@@ -15,6 +16,8 @@ import os
 import re
 import struct
 import subprocess
+import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -24,6 +27,7 @@ import zlib
 import numpy as np
 
 import agent as browser_agent
+import uia
 
 user32, gdi32, kernel32 = ctypes.windll.user32, ctypes.windll.gdi32, ctypes.windll.kernel32
 try:
@@ -75,7 +79,12 @@ def capture(max_w=1280):
         nw = min(max_w, W)
         nh = int(H * nw / W)
         ys, xs = (np.arange(nh) * H / nh).astype(int), (np.arange(nw) * W / nw).astype(int)
-        rgb = img[ys][:, xs][..., [2, 1, 0]].copy()
+        if W > nw * 1.2:  # each dot is the average of four: taking one in three or so left small text full of holes
+            ys2, xs2 = np.minimum(ys + 1, H - 1), np.minimum(xs + 1, W - 1)
+            four = sum(img[a][:, b].astype(np.uint16) for a in (ys, ys2) for b in (xs, xs2)) // 4
+            rgb = four.astype(np.uint8)[..., [2, 1, 0]].copy()
+        else:
+            rgb = img[ys][:, xs][..., [2, 1, 0]].copy()
     finally:
         if bmp:
             gdi32.DeleteObject(bmp)
@@ -202,8 +211,17 @@ def app_of(title):
 def app_names():
     """The apps you have open, the one in front first: app names only (never the page, chat or document titles)."""
     out = []
+    try:
+        import apps
+        known = {re.sub(r"[^a-z0-9 ]", "", a["name"].lower()).strip() for a in apps.load()}
+    except Exception:  # (no list of apps yet)
+        known = set()
     for t in open_windows():
-        name = t.rsplit(" - ", 1)[-1].strip()[:40]
+        # a window whose title doesn't end in an app's name (a note, a folder, a web page) is left out
+        name = re.sub(r"[​-‏]", "", re.split(r"\s[-–—|]\s", re.sub(r"^\(\d+\)\s*", "", t))[-1]).strip()[:40]
+        n = re.sub(r"[^a-z0-9 ]", "", name.lower()).strip()
+        if len(n) < 3 or not (BROWSER_APP.search(n) and len(n) < 20 or any(k and (k == n or n.startswith(k + " ") or k.startswith(n + " ") or k.endswith(" " + n)) for k in known)):
+            continue
         if name and name not in out and name not in ("Settings", "Windows Input Experience", "Task Switching"):
             out.append(name)
     return out
@@ -294,10 +312,10 @@ def press(combo):
     _send(*[_key(v, up=True) for v in reversed(vks)])
 
 
-def type_text(text, delay=0.004):
+def type_text(text, delay=0.004, newline="enter"):
     for ch in text:
         if ch == "\n":
-            press("enter")
+            press(newline)
             continue
         units = ch.encode("utf-16-le")  # an emoji is two UTF-16 halves: each goes as its own key (one key cut it short)
         keys = []
@@ -327,8 +345,18 @@ def title_words(name):
     return words or [name.lower()]
 
 
-def find_window(words):
-    """A visible top-level window whose title contains one of the words (not Pluto's own)."""
+def _names(words, title, any_of=False):
+    """Is this window the app with these words in its name? Whole words ('word' isn't in 'Password manager'), all of them,
+    and not a web page that only mentions it (LeetCode in Chrome isn't VS Code)."""
+    t = title.lower()
+    if any_of:
+        return any(has_word(w, t) for w in words)
+    app = app_of(t)
+    return all(has_word(w, t) for w in words) and not (BROWSER_APP.search(app) and not all(has_word(w, app) for w in words))
+
+
+def find_window(words, any_of=False):
+    """A visible top-level window of the app with these words in its name (not Pluto's own)."""
     found = []
 
     @ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
@@ -337,7 +365,7 @@ def find_window(words):
             b = ctypes.create_unicode_buffer(300)
             user32.GetWindowTextW(h, b, 300)
             t = b.value.lower()
-            if t and "pluto" not in t and any(w in t for w in words):
+            if t and "pluto" not in t and _names(words, t, any_of):
                 found.append(h)
                 return False
         return True
@@ -345,18 +373,18 @@ def find_window(words):
     return found[0] if found else None
 
 
-def bring_to_front(words, wait=0.0):
-    """Wait (up to `wait` s) for a window whose title has one of `words`, restore it and put it in front."""
+def bring_to_front(words, wait=0.0, any_of=False):
+    """Wait (up to `wait` s) for the window of the app with these words in its name, restore it and put it in front."""
     end = time.time() + wait
     while True:
-        h = find_window(words)
+        h = find_window(words, any_of)
         if h or time.time() >= end:
             break
         time.sleep(0.25)
     if not h:
         return False
     to_front(h)
-    return any(w in foreground().lower() for w in words)
+    return _names(words, foreground(), any_of)
 
 
 def to_front(h):
@@ -496,6 +524,59 @@ def open_visibly(name, app=None, log=lambda *a: None):
     return False
 
 
+# The first real video in YouTube's results: not an ad, a Short or a playlist
+FIRST_VIDEO = """(() => { for (const r of document.querySelectorAll('ytd-video-renderer')) {
+  if (r.closest('ytd-reel-shelf-renderer, ytd-ad-slot-renderer, ytd-promoted-video-renderer, ytd-shelf-renderer[is-shorts]')) continue;
+  const a = r.querySelector('a#video-title'); if (a && /\\/watch\\?v=/.test(a.href || '')) return {url: a.href, title: (a.getAttribute('title') || a.textContent || '').trim()}; }
+  return null; })()"""
+PLAYER = """(() => { const v = document.querySelector('video'); if (!v) return null; const p = document.querySelector('#movie_player') || v;
+  const r = p.getBoundingClientRect(); return {paused: v.paused, x: r.left + r.width / 2, y: r.top + r.height / 2}; })()"""
+
+
+def play_youtube(query, log=lambda *a: None, page=None):
+    """'Play lofi music on YouTube': YouTube's search for it, then its first real video, playing in a tab of your Chrome
+    (Pluto's own tab: your others aren't touched). The video's title, or None (then the search results are shown instead)."""
+    url = "https://www.youtube.com/results?search_query=" + urllib.parse.quote(query)
+    own = page is None
+    if own:
+        b = browser_agent.BRIDGE
+        if b is not None and not b.connected() and browser_agent.launch_chrome():
+            for _ in range(16):
+                if b.connected():
+                    break
+                time.sleep(0.5)
+        if b is None or not b.connected():
+            return None
+        page = browser_agent.open_tab_in_chrome(url)
+        bring_to_front(["chrome"], wait=3)
+    else:
+        page.goto(url)
+    try:
+        video = None
+        for _ in range(60):  # the results arrive (about 2 s)
+            video = page.eval(FIRST_VIDEO)
+            if video:
+                break
+            time.sleep(0.15)
+        if not video:
+            return None
+        page.call("Page.navigate", url=video["url"])
+        for _ in range(40):  # it usually starts by itself; if it waits for a click, one click on the video
+            time.sleep(0.25)
+            p = page.eval(PLAYER)
+            if p and not p["paused"]:
+                break
+            if p and _ > 12:
+                for kind in ("mouseMoved", "mousePressed", "mouseReleased"):
+                    page.call("Input.dispatchMouseEvent", type=kind, x=p["x"], y=p["y"], button="left", clickCount=1)
+                break
+        log("youtube: playing", video["url"][-20:])
+        return video["title"]
+    finally:
+        if own:
+            page.release()  # Pluto lets go of the tab; it plays on in front of you
+
+
 def open_site(name, log=lambda *a: None):
     """Not an installed app: Chrome to the front, search Google for it, click the top result (what a person does).
     Returns what was opened, or None (then Google's results are shown)."""
@@ -507,7 +588,7 @@ def open_site(name, log=lambda *a: None):
             time.sleep(0.5)
     if b is None or not b.connected():
         os.startfile("https://www.google.com/search?q=" + urllib.parse.quote(name))
-        bring_to_front(["chrome", "edge", "brave", "firefox"], wait=4)
+        bring_to_front(["chrome", "edge", "brave", "firefox"], wait=4, any_of=True)
         return None
     page = browser_agent.open_tab_in_chrome("https://www.google.com")  # Chrome with no window open: opens one first
     bring_to_front(["chrome"], wait=3)
@@ -568,11 +649,12 @@ def describe(question="What is on my screen?"):
             try:
                 with urllib.request.urlopen(req, timeout=20) as r:
                     parts = json.load(r)["candidates"][0]["content"]["parts"]
-                    text = re.sub(r"[*#_`]", "", " ".join(p.get("text", "") for p in parts if not p.get("thought"))).strip()
+                    # joined as they come: a space in between split words ("[cur ious]", "sur prised") and read them out
+                    text = re.sub(r"[*#_`]", "", "".join(p.get("text", "") for p in parts if not p.get("thought"))).strip()
                     if text:
                         return text
             except urllib.error.HTTPError as e:
-                if e.code in (401, 403):
+                if browser_agent.bad_key(e):
                     return None
             except (OSError, KeyError, IndexError, TypeError, ValueError):  # no answer in it (e.g. blocked): next model
                 pass
@@ -586,6 +668,9 @@ DESK_RULES = """You are Pluto's desktop agent. You operate the user's Windows la
 per turn. You see a screenshot of the whole screen plus the active window's title.
 Coordinates: x and y are 0-1000 across the screenshot's width and height (0,0 = top-left, 1000,1000 = bottom-right).
 Point at the CENTRE of the thing you click. Always give 'target': a few words naming what you click (e.g. 'Bluetooth toggle').
+You may also get ITEMS: the window's buttons and boxes by number, with their real names (and on/off). If what you want is
+in that list, give its number n instead of x and y: it's exact. Only use x and y for something that isn't in the list.
+To type in a listed box, use type_text with its n: that clicks the box too, in one step.
 Be resourceful, like a skilled human helper: there is almost always a way. Pick the fastest reliable route:
 - window to minimize, maximize, restore, close or bring to the front any app's window (by name, or the one in front):
   instant, no questions. Never use PowerShell or keyboard shortcuts for windows. To switch to an app use window (front)
@@ -616,12 +701,16 @@ be done, call done() with success=false, saying what you tried and what the user
 Today is {today}."""
 
 DESK_DECLS = [
-    {"name": "click", "description": "Click at a point on the screen (0-1000 coordinates).",
-     "parameters": {"type": "object", "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}, "target": {"type": "string"},
+    {"name": "click", "description": "Click something: an item by its number (n) when it's in the ITEMS list, else a point "
+                                     "on the screen (x and y, 0-1000 coordinates).",
+     "parameters": {"type": "object", "properties": {"n": {"type": "integer", "description": "the item's number in ITEMS"},
+                                                     "x": {"type": "integer"}, "y": {"type": "integer"}, "target": {"type": "string"},
                                                      "button": {"type": "string", "enum": ["left", "right"]}, "double": {"type": "boolean"}},
-                    "required": ["x", "y", "target"]}},
-    {"name": "type_text", "description": "Type text into whatever has keyboard focus. Optionally press Enter after.",
-     "parameters": {"type": "object", "properties": {"text": {"type": "string"}, "target": {"type": "string"},
+                    "required": ["target"]}},
+    {"name": "type_text", "description": "Type text into the box with number n in ITEMS (it's clicked first), or, without n, "
+                                         "into whatever has keyboard focus. Optionally press Enter after.",
+     "parameters": {"type": "object", "properties": {"n": {"type": "integer", "description": "the box's number in ITEMS"},
+                                                     "text": {"type": "string"}, "target": {"type": "string"},
                                                      "press_enter": {"type": "boolean"}}, "required": ["text", "target"]}},
     {"name": "press_keys", "description": "Press a key or shortcut, e.g. 'enter', 'ctrl+s', 'win', 'alt+tab', 'esc'.",
      "parameters": {"type": "object", "properties": {"keys": {"type": "string"}, "target": {"type": "string"}}, "required": ["keys"]}},
@@ -672,7 +761,21 @@ CMD_BLOCK = re.compile(
     r"takeown|icacls|cmdkey|get-credential|securestring|lsass|mimikatz|schtasks|register-scheduledtask|new-service|"
     r"\bsc(\.exe)?\s+(create|config|delete)|set-service|uac|enablelua|"
     r"login data|cookies|local state|\.ssh|id_rsa|\.pem\b|\.env\b|credential|wallet|gemini_key|control_token|config\.js|"
+    r"passwords?\b|passwd|\bsecrets?\b|\.kdbx|\.pfx|\.ppk|id_ed25519|\.aws\b|\.npmrc|consolehost_history|historysavepath|"
+    r"private_words|user data[\\/]|"  # (an app's 'User Data' folder is a browser's saved logins and history)
     r"\bhklm:|hkey_local_machine", re.I)
+# Looks like reading, but it can send something out of the laptop (and your Windows sign-in with it): another computer's
+# shared folder, or a command aimed at another computer. Slashes after a letter or ':' are ordinary paths and web links.
+NET_PATH = re.compile(r"(?<![:\w\\/])(\\\\|//)(?=['\"\w.$\[?])")
+OTHER_PC = re.compile(r"-(computer(name)?|cn|cimsession)\b|\b(systeminfo|tasklist)(\.exe)?\b.*\s/s\s", re.I)
+# Environment variables and the clipboard can hold keys and passwords (but $env:USERPROFILE in a path is fine)
+HOLDS_KEYS = re.compile(r"(?<!\$)\benv:|\$\{?env:\w*(key|token|secret|pass|pwd|auth)\w*|get-clipboard|\bgcb\b", re.I)
+ASKS_HOST = re.compile(r"^(ping|nslookup|test-(net)?connection|resolve-dnsname)(\.exe)?\b", re.I)
+KNOWN_HOST = re.compile(r"(www\.)?(google|bing|microsoft|cloudflare|github)\.com|localhost|8\.8\.[48]\.[48]|1\.1\.1\.1|1\.0\.0\.1|"
+                        r"(127|10|192\.168)(\.\d{1,3}){2,3}", re.I)
+# '... | % Delete' runs Delete on every file: only these plain details are just reading
+PLAIN_DETAIL = re.compile(r"(full)?name|basename|extension|length|path|id|processname|displayname|status|count|value|key|"
+                          r"directory(name)?|(lastwrite|creation)time|(mainwindow)?title", re.I)
 READ_VERBS = re.compile(r"^(get|test|select|where|sort|measure|format|compare|resolve|split|join|group|convertto|convertfrom|"
                         r"foreach|write-output|out-string)\b", re.I)
 READ_WORDS = {"ls", "dir", "gci", "cat", "gc", "type", "pwd", "echo", "whoami", "hostname", "ipconfig", "systeminfo",
@@ -685,7 +788,7 @@ SAFE_METHODS = re.compile(r"\.(tostring|trim|trimend|trimstart|split|replace|sub
 
 def _reads(seg):
     w = re.match(r"[\w.%?-]+", seg)
-    return bool(w) and (READ_VERBS.match(w.group(0)) is not None or w.group(0).lower() in READ_WORDS)
+    return bool(w) and ((READ_VERBS.match(w.group(0)) is not None and "." not in w.group(0)) or w.group(0).lower() in READ_WORDS)  # ('format.com' isn't Format-Table)
 
 
 # Changes that are fine without a second yes when the task plainly asks for them: (command names, task words or None)
@@ -709,6 +812,8 @@ def asked_change(cmd, task):
     c = cmd.strip()
     if not c or CMD_BLOCK.search(c) or SCRIPTS.search(c) or re.search(r"[{}()>]|::|`|\$\w+\s*=|\$\(", c):
         return False  # anything clever (script blocks, variables, .NET, redirects) is judged by a person
+    if NET_PATH.search(c) or re.search(r"https?://\S*\$", c) or re.search(r"\s-force\b", c, re.I):  # (-Force writes over a file that's there)
+        return False  # another computer's folder, or a web link with something from this laptop put into it
     changed = False
     for seg in re.split(r"\|\||&&|[|;\n]", c):
         seg = seg.strip()
@@ -721,6 +826,9 @@ def asked_change(cmd, task):
             return False
         if verb in ("start-process", "start", "saps") and LAUNCHES_CODE.search(re.sub(r"https?://\S+", "", seg)):
             return False  # a web link is fine; a shell, a script host or a program file is not
+        if verb in ("start-process", "start", "saps") and (re.search(r"-(?:args|argumentlist|a)\w*\b", seg, re.I) or re.search(
+                r"\b(?:shutdown|winget|robocopy|netsh|reg|sc|net|taskkill|format|diskpart|logoff|del|rmdir|schtasks|msedge|chrome)\b(?!\.\w)\s+\S", seg, re.I)):
+            return False  # a program with instructions ('Start-Process shutdown /s') does more than open
         if verb in ("stop-process", "kill", "spps"):  # only apps the task names ("close Chrome completely")
             names = re.findall(r"(?:-name\s+|get-process\s+|gps\s+)['\"]?([\w .-]+?)['\"]?(?:\s|$|,)", c, re.I)
             if not names or not all(n.lower().strip() in task.lower() for n in names):
@@ -739,8 +847,10 @@ def command_risk(cmd):
     c2 = re.sub(r"\d?>\s*\$null", "", c, flags=re.I)  # '2>$null' only hides errors
     if re.search(r"(?<![-<>=!])>|::|\$env:\w+\s*=", c2, re.I):
         return "ask"  # writes a file, calls .NET directly, or changes an environment variable
-    if re.search(r"\.\w+\s*\(", SAFE_METHODS.sub("", c2)):
-        return "ask"  # .NET method calls can change things (e.g. .Delete())
+    if re.search(r"\.\w+\s*\(", SAFE_METHODS.sub("", c2)) or re.search(r"""\.\s*(['"][^'"]*['"]|\$\w+)\s*\(""", c2):
+        return "ask"  # .NET method calls can change things (e.g. .Delete(), also written .'Delete'() or .$name())
+    if NET_PATH.search(c2) or OTHER_PC.search(c2) or HOLDS_KEYS.search(c2):
+        return "ask"  # it could reach another computer, or read keys: 10 Dec, these all counted as "only looking"
     for seg in re.split(r"\|\||&&|[|;\n{}()]", c2):
         seg = seg.strip()
         if not seg or seg[0] in "'\"-" or seg[0].isdigit() or re.match(r"\.[A-Za-z]", seg):
@@ -751,31 +861,86 @@ def command_risk(cmd):
             if rhs and rhs[0] not in "$'\"@[" and not rhs[0].isdigit() and not _reads(rhs):
                 return "ask"
             continue
-        if not _reads(seg):
+        if not _reads(seg) or _acts(seg):
             return "ask"
     return "read"
 
 
-def run_powershell(cmd, timeout=60):
-    """Run it hidden; returns its output (last 4000 characters) for the agent."""
-    try:
-        r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command",
-                            "[Console]::OutputEncoding=[Text.Encoding]::UTF8; " + cmd],
-                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout,
-                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    except subprocess.TimeoutExpired:
-        return {"error": f"the command took longer than {timeout} s and was stopped"}
-    out = (r.stdout or "").strip()
-    if (r.stderr or "").strip():
-        out += "\nERRORS:\n" + r.stderr.strip()
-    return {"exit_code": r.returncode, "output": out[-4000:] or "(no output)"}
+def _acts(seg):
+    """A command on the reading list, used in a way that isn't reading: '| % Delete' / '| ForEach-Object Kill' does that
+    to every item, and looking up a made-up web address can carry something from this laptop out with it."""
+    m = re.match(r"(?:foreach-object|foreach|%)(?:\s+(.*))?$", seg, re.I | re.S)
+    if m:
+        rest = re.sub(r"-(process|begin|end|parallel|throttlelimit\s+\d+)\b", "", m.group(1) or "", flags=re.I).strip()
+        return bool(rest) and not PLAIN_DETAIL.fullmatch(rest)
+    if ASKS_HOST.match(seg):
+        hosts = [w.strip("'\"") for w in seg.split()[1:] if not w.startswith("-") and not w.isdigit()]
+        return not all(KNOWN_HOST.fullmatch(h) for h in hosts)
+    return False
 
 
-RUNS_CODE = re.compile(r"\.(exe|bat|cmd|ps1|vbs|vbe|js|jse|wsf|msi|msix|appx|scr|com|lnk|hta|reg)$", re.I)
+def run_powershell(cmd, timeout=60, cancel=None, cwd=None, env=None):
+    """Run it hidden; returns its output (last 4000 characters) for the agent. cancel: you said stop. What it prints goes to
+    files, not pipes: a program it starts keeps a pipe open, and Pluto waited for that program to be closed (11 Dec)."""
+    nowin = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    with tempfile.TemporaryFile() as out_f, tempfile.TemporaryFile() as err_f:
+        p = subprocess.Popen(["powershell", "-NoProfile", "-NonInteractive", "-Command", "[Console]::OutputEncoding=[Text.Encoding]::UTF8; " + cmd],
+                             stdout=out_f, stderr=err_f, stdin=subprocess.DEVNULL, creationflags=nowin, cwd=cwd, env=env)
+        end = time.time() + timeout
+        while p.poll() is None and time.time() < end and not (cancel is not None and cancel.is_set()):
+            time.sleep(0.05)
+        if p.poll() is None:
+            subprocess.run(["taskkill", "/PID", str(p.pid), "/T", "/F"], capture_output=True, creationflags=nowin)  # it, and what it started
+            stopped = cancel is not None and cancel.is_set()
+            return {"error": "you stopped it" if stopped else f"the command took longer than {timeout} s and was stopped"}
+
+        def text(f):
+            f.seek(0)
+            return f.read()[-40000:].decode("utf-8", "replace").strip()
+        out, err = text(out_f), text(err_f)
+    if err:
+        out += "\nERRORS:\n" + err
+    return {"exit_code": p.returncode, "output": out[-4000:] or "(no output)"}
+
+
+RUNS_CODE = re.compile(r"\.(exe|bat|cmd|ps1|vbs|vbe|js|jse|wsf|msi|msix|appx|scr|com|lnk|hta|reg|py|pyw|jar|url|cpl|msc)$", re.I)
+
+
+def runs_commands():
+    """Is the window in front one where Enter runs what was typed (a terminal, the Run box)?"""
+    return _front_process() in ("windowsterminal.exe", "powershell.exe", "pwsh.exe", "cmd.exe", "conhost.exe", "openconsole.exe") or foreground().strip() == "Run"
+
+
+PRESSED = {"Button", "SplitButton", "MenuItem", "Hyperlink", "CheckBox", "RadioButton", "TabItem"}  # pressing it does what it says
+TEXT_BOXES = {"Edit", "ComboBox", "Document", "Spinner"}
+
+
+SCREEN = threading.RLock()  # the mouse and keyboard: one job at a time
 
 
 class DesktopAgent(browser_agent.Agent):
     decls, rules, kind = browser_agent.with_why(DESK_DECLS), DESK_RULES, "desktop"
+    seen_window = None  # the window in front when it last looked
+
+    @contextlib.contextmanager
+    def _turn(self):
+        """One job at a time uses the screen: wait for the other to finish (False if you stopped this one meanwhile)."""
+        mine = SCREEN.acquire(blocking=False)
+        if not mine:
+            self.now_doing = "waiting for the screen: another job is using it"
+        while not mine and not self.cancel.is_set():
+            mine = SCREEN.acquire(timeout=1)
+        try:
+            yield mine
+        finally:
+            if mine:
+                SCREEN.release()
+
+    def _moved(self):
+        """A different window came to the front since this one looked (you clicked into something, or another job did):
+        acting now would type or click there."""
+        now = user32.GetForegroundWindow()
+        return bool(self.seen_window and now and now != self.seen_window)
 
     def _ensure_page(self):
         self.page = None
@@ -809,22 +974,60 @@ class DesktopAgent(browser_agent.Agent):
                 return True
         return False
 
+    items, _reading = {}, None  # what's in the window in front, by number; the thread that's reading it
+    SEE_WAIT = 1.5  # seconds a step waits for that list (a few windows are slow to answer: then it's the picture alone)
+
+    def _read_items(self):
+        """The buttons and boxes of the window in front, read while the screenshot is taken. Returns a function to call
+        for the result. A window that's still answering the last look is left alone."""
+        got = {}
+        if self._reading is not None and self._reading.is_alive():
+            return lambda: {}
+
+        def read():
+            try:
+                got["items"] = uia.window_items(front_window()[0])
+            except Exception as e:  # noqa: BLE001  (only a help: the picture is still there)
+                self.log("agent: couldn't list the window's buttons", repr(e)[:80])
+        self._reading = threading.Thread(target=read, daemon=True)
+        self._reading.start()
+        by = time.time() + self.SEE_WAIT
+
+        def result():
+            self._reading.join(max(0.0, by - time.time()))
+            return {c["n"]: c for c in got.get("items") or []}
+        return result
+
     def _observe(self):
+        listed = self._read_items()
+        self.seen_window = user32.GetForegroundWindow()
         shot, w, h = capture(1280)
         title = foreground()
-        text = (f"Active window: {title}\nOther open windows: {' | '.join(open_windows())}\n"
+        self.items = listed()
+        text = (f"Active window: {title}\nOther open apps: {' | '.join(app_names())}\n"
                 f"Screenshot is {w}x{h}; use 0-1000 coordinates.")
+        if self.items:
+            text += ("\nITEMS in the window in front (click or type in one by its number, n: exact):\n"
+                     + uia.describe(self.items.values()))
         return {"url": title, "captcha": False}, text, ("image/png", shot)
+
+    def _item(self, a):
+        """The item a step names by its number, if it's in the list."""
+        try:
+            return self.items.get(int(a.get("n") or 0))
+        except (TypeError, ValueError):
+            return None
 
     def _allowed_desktop(self, target, task, enter=False, field=None):
         """field: the box the Enter goes to (what the text was typed into)."""
         target = target or ""
-        if SECURITY.search(target):
-            return self._confirm(f"This changes a security or system setting: '{target[:60]}'. Should I do it?")
+        if SECURITY.search(target):  # (you asked for that change: in Don't ask mode, no second yes)
+            ask = self._confirm_or_go if SECURITY.search(task) else self._confirm
+            return ask(f"This changes a security or system setting: '{target[:60]}'. Should I do it?")
         # Enter in a chat app sends a message only in the message box; in the search box it just opens the chat
         searching = bool(browser_agent.SEARCHY.search(field if field is not None else target))
         if enter and browser_agent.PEOPLE_SITES.search(self.last_url or "") and not searching and \
-                not browser_agent.TASK_SENDS.search(task):  # you asked for the message to be sent: no second yes
+                not browser_agent.asks_to_send(task):  # you asked for the message to be sent: no second yes
             app = self.last_url.rsplit(" - ", 1)[-1][:30] if self.last_url else "that app"
             return self._confirm(f"This would send a message in {app}. Should I send it?")
         return self._allowed(target, self.last_url or "", task)
@@ -832,27 +1035,58 @@ class DesktopAgent(browser_agent.Agent):
     def _do(self, name, a, task):
         W, H = screen_size()
         target = str(a.get("target", ""))
+        if (name in ("click", "type_text", "press_keys", "scroll") or (name == "window" and not str(a.get("app", "")).strip())) and self._moved():
+            return {"error": "another window came to the front since you looked, so nothing was done: look again first"}
         if name == "click":
-            if not self._allowed_desktop(target, task):
+            item = self._item(a)
+            if item is None and a.get("n") and a.get("x") is None:
+                return {"error": "there's no item with that number now: look at the list again, or give x and y"}
+            x, y = uia.centre(item) if item else (int(a.get("x", 500)) * W / 1000, int(a.get("y", 500)) * H / 1000)
+            item = item or uia.at(self.items.values(), x, y)
+            # the safety check reads what the button really says, not only what the AI calls it
+            real = item["name"] if item and item["kind"] in PRESSED and len(item["name"]) <= 40 else ""
+            label = target if not real or real.lower() in target.lower() else f"{real} ({target})" if target else real
+            if not self._allowed_desktop(label, task):
                 return NO
-            self.typed_into = target  # whatever was clicked last is where Enter would go (a field, a chat, a button)
-            click(int(a.get("x", 500)) * W / 1000, int(a.get("y", 500)) * H / 1000, a.get("button") or "left", bool(a.get("double")))
+            # whatever was clicked last is where Enter would go (a field, a chat, a button)
+            self.typed_into = item["name"] if item and item["kind"] in TEXT_BOXES else target
+            click(x, y, a.get("button") or "left", bool(a.get("double")))
             time.sleep(0.7)
             return {"ok": True}
         if name == "type_text":
-            if browser_agent.SENSITIVE.search(target + " " + (self.last_url or "")):
-                return {"error": "refused: looks like a password/OTP/ID field. Ask the user to type it."}
-            if a.get("press_enter") and not self._allowed_desktop(target, task, enter=True, field=target):
+            item = self._item(a)
+            if item and item["kind"] not in TEXT_BOXES:
+                return {"error": f'item {item["n"]} is "{item["name"]}", which isn\'t a box to type in'}
+            box = item["name"] if item else target
+            secret = {"error": "refused: looks like a password/OTP/ID field. Ask the user to type it."}
+            if browser_agent.SENSITIVE.search(f"{target} {box} {self.last_url or ''}") or (item and item.get("secret")):
+                return secret
+            if a.get("press_enter") and not self._allowed_desktop(target, task, enter=True, field=box):
                 return NO
-            self.typed_into = target  # what the last text went into (a search box, or a message box)
-            type_text(str(a.get("text", "")))
+            if item:
+                click(*uia.centre(item))
+                time.sleep(0.3)
+            if uia.typing_secret():  # Windows says the cursor is in a password box, whatever it's called on screen
+                return secret
+            self.typed_into = box  # what the last text went into (a search box, or a message box)
+            text = str(a.get("text", "")).replace("\r\n", "\n").replace("\r", "\n").rstrip("\n")
+            if (a.get("press_enter") or "\n" in text) and runs_commands() and command_risk(text) != "read" and \
+                    not self._confirm_or_go(f"That would run a command on your laptop: {text[:80]}. Should I?"):
+                return NO
+            # In a chat, Enter sends: a line break in the text is Shift+Enter there ("write a reply but don't send it")
+            chat = browser_agent.PEOPLE_SITES.search(self.last_url or "")
+            type_text(text, newline="shift+enter" if chat else "enter")
             if a.get("press_enter"):
                 press("enter")
             time.sleep(0.5)
             return {"ok": True}
         if name == "press_keys":
             keys = str(a.get("keys", ""))
-            if "enter" in keys.lower() and not self._allowed_desktop(target, task, enter=True, field=self.typed_into):
+            enter, title = re.search(r"\b(?:enter|return)\b", keys, re.I), foreground()
+            box = title if re.match(r"(?:delete|confirm|permanently|empty)\b", title, re.I) else ""  # a "Delete File" box: what Enter says yes to
+            if enter and not self._allowed_desktop(box or target, task, enter=True, field="" if box else self.typed_into):
+                return NO
+            if re.search(r"\b(?:delete|del)\b", keys, re.I) and _front_process() == "explorer.exe" and not self._allowed_desktop("Delete", task):  # (a file)
                 return NO
             try:
                 press(keys)
@@ -883,18 +1117,24 @@ class DesktopAgent(browser_agent.Agent):
                 return {"error": "refused: that command touches security settings, passwords or keys, system internals, "
                                  "or downloads/runs hidden code. Find another way, or ask the user to do that part."}
             if risk == "ask":
-                self.note(f"Command waiting for your OK:\n{cmd[:500]}")  # shown in Pluto Control
-                if not self._confirm(f"To {why}, I need to run a command that changes something on your laptop. "
-                                     "It's shown in Pluto Control. Should I run it?"):
-                    return NO
-            return run_powershell(cmd)
+                if browser_agent.ASK_LESS():  # Don't ask mode: it runs, and is shown in Pluto Control (dangerous ones stay refused)
+                    self.note(f"Ran without asking, as you chose:\n{cmd[:500]}")
+                    self.log("agent: ran a command without asking (you chose Don't ask)")
+                else:
+                    self.note(f"Command waiting for your OK:\n{cmd[:500]}")  # shown in Pluto Control
+                    if not self._confirm(f"To {why}, I need your OK to run a command on your laptop. "
+                                         "It's shown in Pluto Control. Should I run it?"):
+                        return NO
+            return run_powershell(cmd, cancel=self.cancel)
         if name == "open_item":
             target = str(a.get("target", "")).strip().strip('"')
             if not target:
                 return {"error": "nothing to open"}
             if browser_agent.SENSITIVE.search(target) or CMD_BLOCK.search(target):
                 return {"error": "refused: that looks private or risky. Ask the user."}
-            if RUNS_CODE.search(target) and not self._confirm(f"Opening {os.path.basename(target)[:60]} runs a program. Should I?"):
+            if NET_PATH.search(target) or re.match(r"file:", target, re.I):  # (another computer's folder is sent your Windows sign-in)
+                return {"error": "refused: that's on another computer. Ask the user to open it."}
+            if RUNS_CODE.search(target) and not self._confirm_or_go(f"Opening {os.path.basename(target)[:60]} runs a program. Should I?"):
                 return NO
             try:
                 os.startfile(target)

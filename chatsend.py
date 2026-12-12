@@ -45,6 +45,15 @@ SEND_FORMS = [
                rf"(?:{APP}\s+)?to\s+(?P<name>.+?)(?:\s+{APP})?$", re.I),
 ]
 NAME_LAST = {0, 5}  # the forms written "<message> to <name>"
+# Words a message starts with, not a surname ("tell Rahul Happy birthday")
+FIRST_WORDS = (r"(?:Happy|Good|Please|Hi|Hello|Hey|Yes|No|Ok|Okay|Call|Come|We|You|The|My|Can|Are|Is|Do|What|When|Where|Why|How|Thanks|Thank|Sorry|"
+               r"Congrats|Congratulations|Merry|Best|It|He|She|They|This|That|There|Let|See|Don't)")
+SHORT_MSGS = {"hi", "hey", "hello", "ok", "okay", "yes", "no", "yep", "nope", "thanks", "sorry", "bye", "congrats", "done", "please", "hii", "hlo", "gm", "gn"}
+# The message is described, not given
+ABOUT_IT = re.compile(rf"^(?:{APP}\s*,?\s*)?send\s+(?!an?\s+(?:whatsapp\s+)?(?:message|text|msg)\b)(?:an?|the|my|his|her|our|their|this|that|these|those|it|"
+                      r"some|what|whatever|\w+['’]s)\s", re.I)
+DESCRIBED = re.compile(r"(?:[\w']+ ){0,3}(?:wish(?:es)?|greetings?|jokes?|poems?|quotes?|shayari|directions|details|address|info(?:rmation)?|weather|news|"
+                       r"summary|reply|update|links?|resume|screenshots?|it|this|that|them|these|those)", re.I)
 NOTE = re.compile(r"\s*\((?:Do it in the|[^()]*isn't installed on this PC)[^()]*\)\s*$")  # Pluto's note on which app to use
 EMPTY_MSG = re.compile(r"^(?:an?\s+)?(?:whatsapp\s+)?(?:message|text|msg|something)$", re.I)
 SELF = re.compile(r"^(?:me|myself|my\s?self|my own (?:chat|number|whatsapp)|(?:the\s+)?message yourself(?: chat)?|"
@@ -96,6 +105,26 @@ def send_job(task):
             msg = re.sub(r"^to\s+(?=\w)", "", msg, flags=re.I)  # "tell Mom to call me" -> "call me"
         q = re.match(r"""^(["'“‘])(.+)(["'”’])$""", msg)
         msg = (q.group(2) if q else msg).strip()
+        if i == 3 and not re.search(rf"\b{SAYING}\b", t, re.I):  # "tell Rahul Sharma I'm late": his whole name
+            more = re.match(rf"((?:(?!I\b|{FIRST_WORDS}\b)[A-Z][\w.]*\s+)+)(?=I\b|I'|[a-z])(.+)", msg)
+            if more:
+                name, msg = f"{name} {more.group(1).strip()}", more.group(2)
+        if i == 3 and not q and not re.search(rf"\b{SAYING}\b", t, re.I):  # what's left isn't a message: "text Mom back", "message Rahul Sharma"
+            rest = msg.lower().split()
+            if name.lower() in ("my", "the", "our", "a") or rest[0] in ("back", "again", "about", "group", "something", "anything", "regarding") or (
+                    len(rest) == 1 and rest[0].strip(".!?") not in SHORT_MSGS):
+                return None
+        if i == 3 and SELF.match(name):
+            return None  # "tell me what Mom said on WhatsApp": a question, not a message to yourself
+        if i in NAME_LAST and re.match(r"(?:to|and)\s", msg, re.I) and re.search(r"\b(?:saying|that says)\b", msg, re.I):
+            # "send a message to Mom saying I gave the keys to Rahul on WhatsApp": to Mom, not Rahul
+            x = re.match(r"to\s+(.+?)\s+(?:saying|that says)\s+(.+)$", f"{msg} to {name}", re.I)
+            if not x:
+                return None
+            name, msg = x.group(1), x.group(2)
+        if i == 3 and re.search(r"\b(?:saying|that says)\b", msg, re.I) and re.match(r"[A-Z][\w.]*(?:\s+[A-Z][\w.]*)*\s+(?:saying|that says)\s", msg):
+            x = re.match(r"([A-Z][\w.]*(?:\s+[A-Z][\w.]*)*)\s+(?:saying|that says)\s+(.+)$", msg)  # "message Rahul Sharma saying I'm late"
+            name, msg = f"{name} {x.group(1)}", x.group(2)
         if not name or not msg or EMPTY_MSG.match(msg) or len(name) > 40 or len(msg) > 700 or "whatsapp" in name.lower():
             continue  # this wording didn't fit ("send a message to Mom saying hi"): another one may
         if re.search(r"\b(?:photo|picture|image|video|file|document|pdf|voice|sticker|gif|location|contact card)s?\b",
@@ -103,6 +132,8 @@ def send_job(task):
             return None  # "send the photo to Mom": an attachment, not words (the step-by-step helper does those)
         if browser_agent.SENSITIVE.search(msg) or LONG_NUMBER.search(msg):
             return {"refuse": "[calm] I don't send passwords, codes, card or ID numbers. Please send that one yourself."}
+        if i in NAME_LAST and not q and not re.search(rf"\b{SAYING}\b", t, re.I) and (ABOUT_IT.match(t) or DESCRIBED.fullmatch(msg)):
+            return None  # "send a joke to Mom", "send my address to Sam": what to send, not the words (it sent "joke")
         return {"name": name, "msg": " ".join(msg.split()), "self": bool(SELF.match(name))}
     return None
 
@@ -262,6 +293,8 @@ def _pick(ag, scr, job, steps):
     for query in queries:
         ag.now_doing = f"looking for {job['name']} in WhatsApp"
         ag.progress(f"Looking for {job['name']}")
+        if not scr.in_front():  # you clicked into something else meanwhile: never type over that
+            return None
         desktop.click(*ocr.centre(scr.search))
         time.sleep(0.25)
         desktop.press("ctrl+a")
@@ -275,7 +308,7 @@ def _pick(ag, scr, job, steps):
             exact, near = [], []
             for ln in scr.rows():
                 n = row_name(ln["text"])
-                if any(same(n, w, 0.93) for w in wants):
+                if any(n.replace(" ", "") == w.replace(" ", "") for w in wants):  # (Priyank isn't Priyanka: a look-alike is asked about)
                     exact.append(ln)
                 elif any(n.startswith(w + " ") or same(n, w) for w in wants):
                     near.append(ln)
@@ -319,7 +352,7 @@ def open_chat(ag, job, steps):
                 (not job["self"] or YOU.search(head["text"])):
             steps.append(f'Opened the chat "{shown}" -> done')
             ag.log("whatsapp: opened", shown)
-            if not job["self"]:  # WhatsApp keeps the search: clear it, so your chat list isn't left filtered
+            if not job["self"] and scr.in_front():  # WhatsApp keeps the search: clear it, so your chat list isn't left filtered
                 desktop.click(*ocr.centre(scr.search))
                 time.sleep(0.15)
                 desktop.press("ctrl+a")

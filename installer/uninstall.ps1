@@ -13,8 +13,8 @@ Set-Location $env:TEMP
 if (-not (Test-Path (Join-Path $App "assistant.py"))) { Write-Host "This does not look like a Pluto install folder: $App" -ForegroundColor Red; exit 1 }
 Write-Host ""
 Write-Host "This removes Pluto from $InstallDir" -ForegroundColor Yellow
-Write-Host "(your Pluto settings, chat history, what Pluto remembers about you, Gemini key file, voice and speech"
-Write-Host "models). Other files in that folder are left alone. It cannot be undone."
+Write-Host "(your Pluto settings, chat history, what Pluto remembers about you, Gemini key file and the voice)."
+Write-Host "Other files in that folder are left alone. It cannot be undone."
 if (-not $Yes) {
     $a = Read-Host "Remove Pluto? (y/N)"
     if (-not ($a -and $a.Trim().ToLower().StartsWith("y"))) { Write-Host "Nothing was removed."; exit 0 }
@@ -24,7 +24,12 @@ if (-not $Yes) {
 Get-CimInstance Win32_Process -Filter "Name='pythonw.exe' OR Name='python.exe'" |
     Where-Object { $_.CommandLine -and $_.CommandLine.ToLower().Contains($InstallDir.ToLower()) } |
     ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-Start-Sleep -Seconds 1
+# (and the Chrome window Pluto opened for itself: its profile is in the app folder)
+$profileDir = (Join-Path $App "chrome-profile").ToLower()
+Get-CimInstance Win32_Process -Filter "Name='chrome.exe' OR Name='msedge.exe'" |
+    Where-Object { $_.CommandLine -and $_.CommandLine.ToLower().Contains($profileDir) } |
+    ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+Start-Sleep -Seconds 2
 
 # 2. Shortcuts that point into this install (Desktop, Start menu, Startup)
 $shell = New-Object -ComObject WScript.Shell
@@ -53,9 +58,24 @@ if ($model -and (Test-Path $ollama)) {
 
 # 4. Pluto's own parts only (what setup made), then the folder if nothing else is in it. Setup can install into any
 #    folder (-InstallDir): removing the whole folder could have taken other files with it.
-foreach ($part in "app", "venv", "models\kokoro", "install.json") {
+#    The app folder goes last: this script is in it, so if something is still open you can run the uninstaller again.
+$stuck = @()
+foreach ($part in "venv", "models\kokoro", "install.json", "app") {
     $p = Join-Path $InstallDir $part
-    if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Recurse -Force }
+    if (-not (Test-Path -LiteralPath $p)) { continue }
+    if ($part -eq "app" -and $stuck) { $stuck += $p; continue }
+    try { Remove-Item -LiteralPath $p -Recurse -Force } catch {
+        Start-Sleep -Seconds 3
+        try { Remove-Item -LiteralPath $p -Recurse -Force } catch { $stuck += $p }
+    }
+}
+if ($stuck) {
+    Write-Host ""
+    Write-Host "Pluto is stopped, but Windows is still using some of its files:" -ForegroundColor Yellow
+    $stuck | ForEach-Object { Write-Host "  $_" }
+    Write-Host "Restart the PC, then delete those folders."
+    if (-not $Yes) { Read-Host "Press Enter to close" | Out-Null }
+    exit 1
 }
 # (the voice's pronunciation data, kept here only if your Windows user name has non-English letters)
 $espeak = Join-Path $env:ProgramData "Pluto\espeak-ng-data"
@@ -67,5 +87,7 @@ else { Write-Host "Other files in $InstallDir were left where they are." }
 Write-Host ""
 Write-Host "Pluto was removed." -ForegroundColor Green
 Write-Host "Python, ffmpeg and Ollama were left installed. Remove them in Settings > Apps if nothing else needs them."
+Write-Host "The speech models (0.6 to 2.2 GB) are in $env:USERPROFILE\.cache\huggingface\hub, in the folders with"
+Write-Host "'faster-whisper' in their names. Delete those too if no other app uses them."
 Write-Host "If you added the Pluto Bridge extension, remove it in chrome://extensions."
 if (-not $Yes) { Read-Host "Press Enter to close" | Out-Null }

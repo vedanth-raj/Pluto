@@ -21,9 +21,62 @@ LONGEST = 500  # messages in one conversation; then a new one starts (each messa
 ID =re.compile(r"^\d{8}-\d{6}(?:-\d{1,3})?$")  # only names Pluto made itself (no paths)
 
 
+# Words that don't help find anything ("what did I tell you about the guitar?" is a search for "guitar")
+_PLAIN = set("""a about again all also am an and any anything are as ask asked at be been before being but by can chat chatted
+could day days did discuss discussed do does doing done earlier find for friday from had has have he her him his how i if in is
+it its just know last like look me mention mentioned monday month more morning my name night of on once one or other our out
+pluto previous previously remember said saturday say saying she should so some something speak spoke suggest suggested sunday
+talk talked talking tell telling than that the their them then there these they thing things think this those thursday time to
+today told tuesday up us was we wednesday week weeks were what when where which who why will with would yesterday you your
+conversation conversations ago""".split())
+
+
+def stems(text):
+    """The words worth searching for, cut short so 'movies' finds 'movie' and 'learning' finds 'learned'."""
+    out = set()
+    for w in re.findall(r"(?:[^\W_]|[ऀ-ॣఀ-౿]){3,}", str(text or "").lower()):  # (Hindi and Telugu vowel signs too)
+        if w not in _PLAIN:
+            w = w.rstrip("s")
+            w = re.sub(r"(?:ing|ed)$", "", w) if len(w) > 5 else w
+            out.add(w[:5].rstrip("eiy") or w)
+    return out
+
+
+DAYS = "monday tuesday wednesday thursday friday saturday sunday".split()
+NUMBER = {"a": 1, "one": 1, "two": 2, "couple of": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "few": 4}
+
+
+def when(text, now=None):
+    """The time a question is about: 'yesterday', 'last week', 'on Monday', 'three days ago' -> (from, to) in seconds,
+    or None when it doesn't say."""
+    t, now = str(text or "").lower(), now or time.time()
+    d = time.localtime(now)
+    midnight = time.mktime((d.tm_year, d.tm_mon, d.tm_mday, 0, 0, 0, 0, 0, -1))
+    day = 86400
+    if re.search(r"\byesterday\b|\blast (?:night|evening)\b", t):
+        return midnight - day, midnight + (6 * 3600 if "night" in t else 0)
+    if re.search(r"\b(?:today|this (?:morning|afternoon|evening)|tonight|earlier today)\b", t):
+        return midnight, now
+    m = re.search(r"\b(\d{1,2}|a|one|two|three|four|five|six|seven|couple of|few) (day|week|month)s? (?:ago|back)\b", t)
+    if m:
+        n = (int(m.group(1)) if m.group(1).isdigit() else NUMBER[m.group(1)]) * {"day": 1, "week": 7, "month": 30}[m.group(2)]
+        loose = {"day": 0, "week": 3, "month": 10}[m.group(2)] + (2 if m.group(1) == "few" else 0)
+        return midnight - (n + loose) * day, min(now, midnight - (n - loose - 1) * day)
+    if re.search(r"\b(?:last|past|this) week\b", t):
+        return midnight - 13 * day if "last week" in t else midnight - 7 * day, now
+    if re.search(r"\b(?:last|past|this) month\b", t):
+        return midnight - 60 * day if "last month" in t else midnight - 31 * day, now
+    m = re.search(r"\b(" + "|".join(DAYS) + r")\b", t)
+    if m:
+        back = (d.tm_wday - DAYS.index(m.group(1))) % 7 or 7
+        return midnight - back * day, midnight - (back - 1) * day
+    return None
+
+
 class Sessions:
-    def __init__(self, folder=DIR, enabled=lambda: True):
+    def __init__(self, folder=DIR, enabled=lambda: True, online=lambda: False):
         self.dir, self.enabled, self.lock, self.cur = folder, enabled, threading.Lock(), None
+        self.online = online  # is Pluto allowed online now? (what you say in offline mode is marked by its absence)
 
     def _path(self, sid):
         return os.path.join(self.dir, sid + ".json")
@@ -70,7 +123,10 @@ class Sessions:
                 (who == "you" and len(c["messages"]) >= LONGEST)
             if new:
                 c = self.cur = self._fresh(now)
-            c["messages"].append({"t": round(now, 1), "who": who, "text": str(text)[:4000], "via": via})
+            m = {"t": round(now, 1), "who": who, "text": str(text)[:4000], "via": via}
+            if self.online():
+                m["on"] = 1  # not said in offline mode: Pluto may look it up later with the online brain
+            c["messages"].append(m)
             c["last"] = now
             if who == "you" and not c["title"]:
                 c["title"] = str(text).strip()[:80]
@@ -154,6 +210,38 @@ class Sessions:
                         "last": c.get("last", 0), "count": len(c["messages"]), "live": c["id"] == live and not c.get("ended")})
         out.sort(key=lambda s: s["last"], reverse=True)
         return out[:limit]
+
+    def recall(self, what="", since=0.0, until=None, online=True, limit=8):
+        """What you and Pluto said about something in earlier conversations (not the one going on now):
+        ([{'t', 'you', 'pluto'}], oldest). The best matches, oldest first; with no words, everything from that time.
+        online: the answer will come from Google's AI, so only what wasn't said in offline mode. oldest: when the
+        earliest thing it could look at was said (None: nothing yet)."""
+        want, until, found, oldest = stems(what), until or time.time(), [], None
+        live = self.current_id()
+        for path in sorted(glob.glob(os.path.join(self.dir, "*.json")), reverse=True)[:1000]:  # names are times: newest first
+            sid = os.path.basename(path)[:-5]
+            c = self._load(sid) if sid != live else None
+            msgs = c["messages"] if c else []
+            for i, m in enumerate(msgs):
+                text = str(m.get("text", ""))
+                if m.get("who") != "you" or text == "(talk nearby)" or (online and not m.get("on")):
+                    continue
+                reply = []
+                for x in msgs[i + 1:]:
+                    if x.get("who") != "pluto":
+                        break
+                    if x.get("on") or not online:
+                        reply.append(str(x.get("text", "")))
+                t, reply = float(m.get("t") or 0), " ".join(reply)[:400]
+                oldest = t if oldest is None else min(oldest, t)
+                if not since <= t <= until:
+                    continue
+                mine, its = stems(text), stems(reply)
+                score = sum(2 if w in mine else 1 if w in its else 0 for w in want)
+                found.append((score, t, text[:300], reply))
+        hits = [f for f in found if f[0]] or (found if since or not want else [])  # nothing about it that day: that day
+        hits = sorted(sorted(hits, reverse=True)[:limit], key=lambda f: f[1])
+        return [{"t": t, "you": you, "pluto": pluto} for _s, t, you, pluto in hits], oldest
 
     def delete(self, sid):
         if not ID.match(str(sid or "")):

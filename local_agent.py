@@ -487,6 +487,9 @@ class LocalAgent(desktop.DesktopAgent):
         steps = []  # one line each: what was done, and whether it changed anything
         if not self._ready():  # the laptop is locked and stayed locked (or you stopped the task)
             return self._not_ready()
+        import chatsend
+        if any("already sent" in n for n in notes) and chatsend.send_job(task):  # it took over half way: never the same message twice
+            return {"failed": "I think it was sent already, so I didn't send it again. Please take a quick look at the chat.", "final": True}
         done_fast = self._send_chat(task, steps) or self._open_chat(task, steps) or self._quick_type(task, steps)
         if done_fast:
             self.notify(done_fast)

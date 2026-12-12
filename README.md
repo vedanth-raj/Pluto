@@ -29,6 +29,15 @@ A free, private voice assistant for Windows that listens, understands what you m
 | **Sees your screen** | "What do you think of this?" Pluto looks and answers. |
 | **Remembers** | "Remember that I like dark mode." Passwords and numbers are never kept. |
 | **Works offline** | No internet? Pluto still does things on your screen (opens apps and chats, ticks boxes, types, changes settings) with an AI model on your laptop. Setup picks the best one for your PC. |
+| **Your phone too** | Message Pluto from anywhere on Telegram (free): "read me my new mails", "send me my resume", "send me a screenshot". Off until you connect it. |
+| **Hindi and Telugu** | Speak or type either one, and Pluto answers in it. |
+| **Your documents** | "Summarise my project report", "what does my resume say about Python?", "quiz me on my physics notes". Word, PowerPoint, Excel and text files work offline too. |
+| **Several jobs at once** | Up to three at the same time, and jobs on a schedule: "every morning at 8, read me my new mails". |
+| **Gmail in seconds** | "Delete every newsletter" (every page of them, checked at the end), "which mails need a reply?", "open the mail from Raja". |
+| **Your choice of AI** | Free Google Gemini by default, the AI on your laptop offline, and a backup of your choice (OpenRouter, Groq, OpenAI, LM Studio...) when Google is busy. |
+| **Ask first, or don't** | Pluto checks with you before changes; switch on "Don't ask" and it just does what you ask. Paying and buying always ask. |
+| **Job hunting** | "Find 5 AI startups in Hyderabad that take interns and cold mail them my resume": Pluto searches, reads each company's own site for the careers address it publishes (never a guessed one), makes a one-page resume for each from your own resume's words, writes each mail, and sends it from your Gmail. It follows the job-search wishes you write in your notes. |
+| **Add-ons and connectors** | Connect Canva, Notion or Linear with one click (you sign in and allow Pluto in your own browser), or add any MCP add-on. All optional. |
 | **Instant commands** | Volume, brightness, media, windows, tabs, Wi-Fi, Bluetooth, night light, dark mode, battery: done in under a second, with no AI and no internet. |
 | **Hears you clearly** | On NVIDIA graphics, a large speech model runs on the GPU in about half a second. |
 
@@ -70,9 +79,12 @@ A calm place to type or talk, watch tasks happen in plain words, stop anything w
 - **Speech stays on your PC.** Speech recognition (faster-whisper) and Pluto's voice (Kokoro) run locally. Audio is never saved or uploaded.
 - **Quiet during calls.** When another app uses the microphone, Pluto closes it completely.
 - **Never your passwords.** It won't type passwords, codes, card or ID numbers.
-- **Asks first.** Paying, buying and publishing always need your yes. Sending, deleting or unsubscribing asks first unless that's exactly what you asked for. Commands that change your PC are shown to you first; risky ones are refused.
-- **History on your PC.** Turn saving off or clear it any time in Pluto Control.
-- **Offline when you want.** Say "go offline" and nothing leaves your laptop. When online, the words of your question go to Google Gemini with your own key.
+- **Asks first.** Paying, buying and posting publicly always need your yes. Sending, deleting or unsubscribing asks first unless that's exactly what you asked for. Opening, copying, moving or renaming what you asked for happens at once; other commands that change your PC are shown to you first, and risky ones are refused.
+- **History on your PC.** Turn saving off or clear it any time in Pluto Control (clearing it also clears Pluto's log).
+- **Clear about what goes online.** When online, Pluto sends Google Gemini, with your own key: the words of your question and the last few lines of the conversation, the names of the apps you have open, what you asked it to remember, and your recent requests. For a task, or when you ask about your screen or one of your documents, a picture of the screen or the page, or that document, goes too. On a free key, [Google says](https://ai.google.dev/gemini-api/terms#data-use-unpaid) it may use them to improve its products and people may review them.
+- **Only if you turn them on.** Your phone: your messages to Pluto and its answers pass through Telegram. A backup AI: your questions also go to the service you picked. Add-ons: they run on your PC and get what Pluto asks them. Connectors (Canva, Notion...): what Pluto asks them goes to that service, with the key you gave it, which stays on your PC.
+- **Job hunting.** Company websites are read straight from your laptop. To make a resume for a job, your resume file goes to Gemini once to be copied out, and only its own words are used. Mails go only to addresses a company publishes or that you give, and only when you asked for them to be sent.
+- **Offline when you want.** For anything private, say "go offline": your questions and your screen stay on your laptop, and a job already running stops using the internet too.
 
 ## Requirements
 
@@ -81,7 +93,7 @@ Optional: an NVIDIA graphics card (faster, more accurate listening) and a free G
 
 ## Things to try
 
-"Open WhatsApp" · "Open the Design team group" · "Set a timer for 10 minutes" · "Remind me at 6 to call Mom" · "Send hi to Mom on WhatsApp" · "Set the volume to 40" · "Minimise this window" · "Turn on night light" · "What's on my screen?" · "Check my latest emails" · "Find my resume and open it" · "Turn on Bluetooth" · "Build me a habit tracker" · "What are you doing?" · "Don't close Claude" (while a task runs) · "Stop the task" · "Go offline" · "Bye"
+"Open WhatsApp" · "Close everything except Claude" · "Play lofi music on YouTube" · "Summarise my project report" · "Which mails need a reply?" · "Delete every newsletter in my Gmail" · "Remind me tomorrow afternoon to pay rent" · "Open the Design team group" · "Set a timer for 10 minutes" · "Remind me at 6 to call Mom" · "Send hi to Mom on WhatsApp" · "Set the volume to 40" · "Minimise this window" · "Turn on night light" · "What's on my screen?" · "Check my latest emails" · "Find my resume and open it" · "Turn on Bluetooth" · "Build me a habit tracker" · "What are you doing?" · "Don't close Claude" (while a task runs) · "Stop the task" · "Go offline" · "Bye"
 
 ## Website
 
@@ -115,6 +127,22 @@ Run from source with Python 3.12 and the packages in `installer/requirements.txt
 | `report.py` | Report a problem: a short log summary with names, emails and numbers removed; nothing is sent |
 | `pluto-bridge-extension/` | Optional Chrome extension so tasks run in your own Chrome |
 | `installer/` | Setup, uninstall, requirements |
+
+## What's new in 1.2.5
+
+- **Job hunting:** search, find the careers address each company publishes, a one-page resume made for each job from your own resume, and a tailored cold mail sent from your Gmail. All of it follows the job-search wishes in your notes.
+- **Connectors:** connect Canva, Notion or Linear in Pluto Control, by signing in to them in your browser. Optional.
+
+- **Your phone:** message Pluto on Telegram from anywhere, and it works on your laptop (off until you connect it in Settings).
+- **Hindi and Telugu:** speak or type either one; Pluto answers in it.
+- **Your documents:** ask about a PDF, Word, PowerPoint, Excel or text file on your laptop.
+- **Several jobs at once,** jobs on a schedule, and MCP add-ons.
+- **Gmail done properly:** "delete every newsletter" now goes through every page and checks before it says it's done, one Gmail tab is reused instead of a new one each time, and "which mails need a reply?" and "open the mail from X" take seconds.
+- **Quicker:** "close everything except Claude", and "play lofi music on YouTube" now plays it; most everyday requests are done in about a second.
+- **A backup AI of your choice** for when Google's free AI is busy or at its limit.
+- **"Don't ask" mode,** like a bypass mode: no yes-or-no about what you asked for. Paying, buying, and sending, deleting or posting you didn't ask for still ask.
+- **Safer and more private:** about 100 problems found by careful reviews were fixed (going offline now really is offline, money and codes are checked everywhere, it never types into a window you switched to), two Windows users on one PC each get their own Pluto, and the privacy notes say exactly what goes online.
+- **New licence:** from 1.2.5 Pluto is free for personal, school and other noncommercial use (PolyForm Strict 1.0.0).
 
 ## What's new in 1.2.4
 
@@ -162,4 +190,6 @@ Run from source with Python 3.12 and the packages in `installer/requirements.txt
 
 ## License
 
-[MIT](LICENSE)
+Pluto is free for personal, school and other noncommercial use. You may not redistribute it, change it or sell it. See [LICENSE](LICENSE) (PolyForm Strict 1.0.0).
+
+This covers Pluto 1.2.5 and later. Versions up to 1.2.4 came out under the MIT License and keep it.

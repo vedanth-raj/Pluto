@@ -22,13 +22,19 @@ $A = [System.Windows.Automation.AutomationElement]
 $TS = [System.Windows.Automation.TogglePattern]::ToggleStateProperty
 $cr = New-Object System.Windows.Automation.CacheRequest
 foreach ($p in @($A::NameProperty, $A::ControlTypeProperty, $A::BoundingRectangleProperty, $A::IsEnabledProperty,
-                 $A::IsTogglePatternAvailableProperty, $TS)) { $cr.Add($p) }
+                 $A::IsPasswordProperty, $A::IsTogglePatternAvailableProperty, $TS)) { $cr.Add($p) }
 $cr.AutomationElementMode = [System.Windows.Automation.AutomationElementMode]::None
 $cond = New-Object System.Windows.Automation.PropertyCondition($A::IsOffscreenProperty, $false)
 while ($true) {
   $line = [Console]::In.ReadLine()
   if ($line -eq $null) { break }
   try {
+    if ($line -eq 'focus') {
+      $c = $A::FocusedElement.Current
+      [Console]::Out.WriteLine((ConvertTo-Json -Compress @{ok = $true; name = [string]$c.Name; secret = [bool]$c.IsPassword}))
+      [Console]::Out.Flush()
+      continue
+    }
     $root = $A::FromHandle([IntPtr][long]$line)
     $h = $cr.Activate()
     try { $all = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond) } finally { $h.Dispose() }
@@ -42,7 +48,7 @@ while ($true) {
         if ($e.GetCachedPropertyValue($A::IsTogglePatternAvailableProperty)) {
           try { $state = [string]$e.GetCachedPropertyValue($TS) } catch {} }
         $out.Add(@($c.ControlType.ProgrammaticName.Substring(12), [string]$c.Name, [int]$r.X, [int]$r.Y, [int]$r.Width, [int]$r.Height,
-                   [bool]$c.IsEnabled, $state))
+                   [bool]$c.IsEnabled, $state, [bool]$c.IsPassword))
       } catch {}
       if ($out.Count -ge 600) { break }
     }
@@ -97,6 +103,20 @@ class _Reader:
                         return {"ok": False, "error": "unreadable answer"}
                 self.stop()  # hung or died: start a fresh helper and try once more
             return {"ok": False, "error": "the window didn't answer"}
+
+    def focus(self, timeout=1.5):
+        """The box the cursor is in: {'name': ..., 'secret': True for a password box}; {} if it can't be told quickly
+        (or the helper isn't running: it starts with the first look at a window)."""
+        with self.lock:
+            if self.proc is None or self.proc.poll() is not None:
+                return {}
+            try:
+                self.proc.stdin.write("focus\n")
+                self.proc.stdin.flush()
+                return json.loads(self.lines.get(timeout=timeout) or "{}")
+            except (OSError, ValueError, queue.Empty):
+                self.stop()  # a late answer would be taken for the next one
+                return {}
 
     def stop(self):
         p, self.proc = self.proc, None
@@ -167,10 +187,11 @@ def controls(hwnd, limit=90):
     if not res.get("ok"):
         return []
     left, top, right, bottom = window_rect(hwnd)
-    W, H = user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)
+    W, H = user32.GetSystemMetrics(78) or user32.GetSystemMetrics(0), user32.GetSystemMetrics(79) or user32.GetSystemMetrics(1)  # all the monitors
+    vx, vy = user32.GetSystemMetrics(76), user32.GetSystemMetrics(77)
     out = []
-    for kind, name, x, y, w, h, enabled, state in res.get("items") or []:
-        name = " ".join(str(name or "").split())[:60]
+    for kind, name, x, y, w, h, enabled, state, *secret in res.get("items") or []:
+        name =" ".join(str(name or "").split())[:60]
         if kind not in CLICKABLE or not enabled:
             continue
         if not name and kind != "Edit":
@@ -178,10 +199,11 @@ def controls(hwnd, limit=90):
         if kind in ("Document", "Custom") and not state:
             continue  # the whole page: its contents are listed one by one
         cx, cy = x + w / 2, y + h / 2
-        if not (max(left, 0) <= cx <= min(right, W) and max(top, 0) <= cy <= min(bottom, H)):
+        if not (max(left, vx) <= cx <= min(right, vx + W) and max(top, vy) <= cy <= min(bottom, vy + H)):
             continue  # off the window or off the screen
         out.append({"kind": kind, "name": name or "text box", "x": x, "y": y, "w": w, "h": h,
-                    "state": {"On": "on", "Off": "off", "Indeterminate": ""}.get(state, "")})
+                    "state": {"On": "on", "Off": "off", "Indeterminate": ""}.get(state, ""),
+                    "secret": bool(secret and secret[0])})  # a password box: Windows itself says so
     # A list row and the button inside it with the same name: keep the smaller (more exact) one
     keep = []
     for c in sorted(out, key=lambda c: c["w"] * c["h"]):
@@ -193,6 +215,28 @@ def controls(hwnd, limit=90):
     for i, c in enumerate(keep[:limit], 1):
         c["n"] = i
     return keep[:limit]
+
+
+def window_items(hwnd, limit=60):
+    """controls(), without the window's own minimise / maximise / close buttons (there's a safer way to do those)."""
+    items = controls(hwnd, limit=limit + 10)
+    left, top, right, _b = window_rect(hwnd) if items else (0, 0, 0, 0)
+    items = [c for c in items if not (c["name"] in ("Minimize", "Maximize", "Restore", "Close", "Minimise", "Maximise")
+                                      and c["y"] - top < 160 and c["x"] > right - 700)][:limit]
+    for i, c in enumerate(items, 1):
+        c["n"] = i
+    return items
+
+
+def at(items, x, y):
+    """The smallest control under this point of the screen, or None."""
+    under = [c for c in items if c["x"] <= x <= c["x"] + c["w"] and c["y"] <= y <= c["y"] + c["h"]]
+    return min(under, key=lambda c: c["w"] * c["h"]) if under else None
+
+
+def typing_secret():
+    """Is the cursor in a password box? Windows knows, whatever the box is called. False if it can't be told."""
+    return bool(READER.focus().get("secret"))
 
 
 def describe(items):

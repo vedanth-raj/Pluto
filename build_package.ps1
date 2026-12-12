@@ -25,7 +25,9 @@ $Zip = Join-Path $Dist "Pluto-Setup.zip"
 
 $AppFiles = "assistant.py", "voice.py", "micguard.py", "apps.py", "overlay.py", "agent.py", "desktop.py",
             "bridge.py", "cdp.py", "control.py", "control.html", "sessions.py", "builder.py", "uia.py", "quick.py",
-            "local_agent.py", "fastjobs.py", "chatsend.py", "ocr.py", "report.py", "timers.py", "pluto.ico"
+            "local_agent.py", "fastjobs.py", "chatsend.py", "ocr.py", "report.py", "timers.py", "routines.py", "tongues.py", "phone.py", "addons.py", "docs.py", "otherai.py",
+            "research.py", "resume.py", "connectors.py",
+            "pluto.ico"
 $ExtFiles = "manifest.json", "bg.js"
 $InstAppFiles = "requirements.txt", "uninstall.ps1", "me.template.md"
 $TopFiles = "setup.ps1", "Setup Pluto.cmd", "README.txt"
@@ -38,11 +40,12 @@ foreach ($f in $AppFiles) { Copy-Item (Join-Path $Root $f) (Join-Path $Stage "ap
 foreach ($f in $ExtFiles) { Copy-Item (Join-Path $Root "pluto-bridge-extension\$f") (Join-Path $Stage "app\pluto-bridge-extension") }
 foreach ($f in $InstAppFiles) { Copy-Item (Join-Path $Inst $f) (Join-Path $Stage "app") }
 foreach ($f in $TopFiles) { Copy-Item (Join-Path $Inst $f) $Stage }
+foreach ($to in $Stage, (Join-Path $Stage "app")) { Copy-Item (Join-Path $Root "LICENSE") (Join-Path $to "LICENSE.txt") }
 [IO.File]::WriteAllText((Join-Path $Stage "app\VERSION"), $Version, (New-Object Text.UTF8Encoding $false))
 
 # 2. Privacy check: private files must not be there, and no file may contain secrets or personal data
 $problems = @()
-$privateNames = "me.md", "gemini_key.txt", "config.js", "control_token.txt", "pluto_settings.json", "apps.json"
+$privateNames = "me.md", "gemini_key.txt", "config.js", "control_token.txt", "pluto_settings.json", "apps.json", "phone.json", "addons.json", "other_ai.json", "connectors.json"
 $files = Get-ChildItem $Stage -Recurse -File
 foreach ($f in $files) {
     if ($privateNames -contains $f.Name) { $problems += "private file: $($f.FullName)" }

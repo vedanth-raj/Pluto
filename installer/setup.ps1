@@ -108,6 +108,25 @@ function Get-PcSpec {
     [pscustomobject]@{ RamGB = $ram; VramGB = $vram; Gpu = $gpu; FreeGB = $free; Drive = $root }
 }
 
+function Test-HaveModel([string]$Model) {
+    # Is this offline brain on the PC already? (Ollama's own list of what it has downloaded)
+    $dirs = @($env:OLLAMA_MODELS, (Join-Path $env:USERPROFILE ".ollama\models")) | Where-Object { $_ }
+    if ($old -and $old.ollama_models) { $dirs += [string]$old.ollama_models }
+    $name, $tag = $Model.Split(":")
+    foreach ($d in $dirs) { if (Test-Path (Join-Path $d "manifests\registry.ollama.ai\library\$name\$tag")) { return $true } }
+    return $false
+}
+
+function Get-BaseNeed([bool]$GpuEars) {
+    # The disk space everything but the offline brain still needs: what an earlier setup already downloaded isn't counted
+    # again (an update is only a few MB)
+    $need = 0.5
+    if (-not (Test-Path (Join-Path $Venv "Lib\site-packages\faster_whisper")) -or -not (Test-Path (Join-Path $Kokoro "kokoro-v1.0.onnx"))) { $need = $BaseNeedGB }
+    $turbo = Get-ChildItem (Join-Path $env:USERPROFILE ".cache\huggingface\hub") -Filter "models--*faster-whisper-large-v3-turbo" -Directory -ErrorAction SilentlyContinue
+    if ($GpuEars -and -not $turbo) { $need += 1.7 }  # the accurate speech model for the graphics card
+    return $need
+}
+
 function Select-BestModel($Spec) {
     # Speed matters for a voice assistant: pick the biggest brain this PC runs at a comfortable speed.
     if ($Spec.VramGB -ge 7.5 -and $Spec.RamGB -ge 15) {
@@ -121,16 +140,23 @@ function Select-BestModel($Spec) {
     }
     $names = @($Sizes.Keys)
     $i = [array]::IndexOf($names, $pick)
-    while ($i -gt 0 -and $Spec.FreeGB -lt ($Sizes[$names[$i]] + $BaseNeedGB + 1)) { $i-- }
+    while ($i -gt 0 -and -not (Test-HaveModel $names[$i]) -and $Spec.FreeGB -lt ($Sizes[$names[$i]] + $BaseNeedGB + 1)) { $i-- }
     if ($names[$i] -ne $pick) { $why += ", made smaller to fit the $($Spec.FreeGB) GB free disk" }
     [pscustomobject]@{ Model = $names[$i]; Why = $why; SizeGB = $Sizes[$names[$i]] }
 }
 
 function Find-Python {
+    # Python's answer is read as UTF-8, so a Windows user name with other letters (an accent, Hindi...) comes back whole
+    $enc = [Console]::OutputEncoding
+    try { [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false } catch {}
+    try { return Get-PythonPath } finally { try { [Console]::OutputEncoding = $enc } catch {} }
+}
+
+function Get-PythonPath {
     foreach ($v in "3.12", "3.13", "3.11") {
         try {
             $ErrorActionPreference = "Continue"
-            $exe = & py "-$v" -c $IsX64 2>$null
+            $exe = & py "-$v" -X utf8 -c $IsX64 2>$null
             $ok = ($LASTEXITCODE -eq 0)
             $ErrorActionPreference = "Stop"
             if ($ok -and $exe) { return ([string]$exe).Trim() }
@@ -142,7 +168,7 @@ function Find-Python {
             if (Test-Path $exe) {
                 try {
                     $ErrorActionPreference = "Continue"
-                    $real = & $exe -c $IsX64 2>$null
+                    $real = & $exe -X utf8 -c $IsX64 2>$null
                     $ErrorActionPreference = "Stop"
                     if ($real) { return $exe }
                 } catch { $ErrorActionPreference = "Stop" }
@@ -229,13 +255,13 @@ try {
     Write-Step "Checking this PC"
     $spec = Get-PcSpec
     $gpuEars = ($spec.Gpu -match "NVIDIA" -and $spec.VramGB -ge 3.5)
-    if ($gpuEars) { $BaseNeedGB += 1.7 }  # the accurate speech model for the graphics card
+    $BaseNeedGB = Get-BaseNeed $gpuEars
     Write-Info ("RAM {0} GB | graphics: {1} ({2} GB) | free on {3} {4} GB" -f $spec.RamGB, $spec.Gpu, $spec.VramGB, $spec.Drive, $spec.FreeGB)
     $best = Select-BestModel $spec
     # An update: keep what you chose before (your name, and the offline brain you picked in Pluto Control)
     $old = $null
     $oldSettings = Join-Path $App "cache\pluto_settings.json"
-    if (Test-Path $oldSettings) { try { $old = Get-Content $oldSettings -Raw | ConvertFrom-Json } catch { $old = $null } }
+    if (Test-Path $oldSettings) { try { $old = Get-Content $oldSettings -Raw -Encoding UTF8 | ConvertFrom-Json } catch { $old = $null } }
     if ($old) {
         Write-Info "Updating your Pluto: your name, key, settings and history stay." "Green"
         if (-not $Name -and $old.user_name) { $Name = [string]$old.user_name }
@@ -245,7 +271,7 @@ try {
     }
     if ($Model) { $best = [pscustomobject]@{ Model = $Model; Why = "chosen by you"; SizeGB = $Sizes[$Model] } }
     Write-Info ("Offline brain: {0} ({1} GB download) - {2}" -f $best.Model, $best.SizeGB, $best.Why) "Green"
-    $need = $BaseNeedGB + $(if ($SkipModel) { 0 } else { $best.SizeGB })
+    $need = $BaseNeedGB + $(if ($SkipModel -or (Test-HaveModel $best.Model)) { 0 } else { $best.SizeGB })
     if ($spec.FreeGB -lt $need) { throw "Not enough free disk: about $need GB is needed on $($spec.Drive), $($spec.FreeGB) GB is free." }
 
     $python = Find-Python
@@ -281,6 +307,8 @@ try {
 
     # Questions first, so the long downloads can run unattended.
     Write-Step "A few questions"
+    Write-Info "Pluto is free for personal, school and other noncommercial use. By continuing you agree to its license"
+    Write-Info "(LICENSE.txt, next to this setup): please don't copy it on, change it or sell it."
     if (-not $Name) {
         $Name = if ($Yes) { $env:USERNAME } else { Read-Host "What should Pluto call you? (Enter = $env:USERNAME)" }
         if ([string]::IsNullOrWhiteSpace($Name)) { $Name = $env:USERNAME }
@@ -351,9 +379,14 @@ try {
     if (-not (Test-Path $me)) { Copy-Item (Join-Path $App "me.template.md") $me }
     $vpy = Join-Path $Venv "Scripts\python.exe"
     $vpyw = Join-Path $Venv "Scripts\pythonw.exe"
-    if (-not (Test-Path $vpy)) {
+    $venvOk = $false
+    if (Test-Path $vpy) {  # (one left half made, or made with a Python that's gone, is made again)
+        try { $ErrorActionPreference = "Continue"; & $vpy -m pip --version 2>$null | Out-Null; $venvOk = ($LASTEXITCODE -eq 0) } catch { $venvOk = $false }
+        $ErrorActionPreference = "Stop"
+    }
+    if (-not $venvOk) {
         Write-Info "Creating Pluto's Python environment..."
-        Invoke-Tool $python @("-m", "venv", $Venv) "Creating the Python environment"
+        Invoke-Tool $python @("-m", "venv", "--clear", $Venv) "Creating the Python environment"
     }
     Write-Info "Installing Python packages (a few minutes)..."
     Invoke-Tool $vpy @("-m", "pip", "install", "--disable-pip-version-check", "-q", "--upgrade", "pip") "Updating pip"
@@ -404,7 +437,7 @@ try {
     $settingsFile = Join-Path $cache "pluto_settings.json"
     $settings = [ordered]@{ mode = "auto" }
     if (Test-Path $settingsFile) {
-        try { (Get-Content $settingsFile -Raw | ConvertFrom-Json).PSObject.Properties | ForEach-Object { $settings[$_.Name] = $_.Value } } catch {}
+        try { (Get-Content $settingsFile -Raw -Encoding UTF8 | ConvertFrom-Json).PSObject.Properties | ForEach-Object { $settings[$_.Name] = $_.Value } } catch {}
     }
     $settings["user_name"] = $Name
     $settings["offline_model"] = $best.Model

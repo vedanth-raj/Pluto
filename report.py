@@ -160,7 +160,7 @@ def build(status, settings, note="", log_path=LOG, now=None, version="dev"):
         f"Speech recognition runs on: {status.get('ears') or 'unknown'}",
         "",
         "== Pluto's settings ==",
-        f"State: {status.get('state', '?')}",
+        f"State: {'Working on a task' if str(status.get('state', '')).startswith('Working') else scrub(str(status.get('state', '?')), names)}",
         f"Mode: {status.get('mode', '?')} | online now: {yes(status.get('online'))} | Gemini key added: {yes(status.get('gemini'))}"
         + (" (refused by Google)" if status.get("key_refused") else ""),
         f"Chrome linked (Pluto Bridge): {yes(status.get('chrome'))}",

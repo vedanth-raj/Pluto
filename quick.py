@@ -83,6 +83,17 @@ ASKS = re.compile(r"\b(open|send|type|write|search|find|play|click|go to|call|me
                   r"post|reply|turn|switch|set|start|run|book|order|close|quit|minimi[sz]e|maximi[sz]e|hide|restore|and|then|also)\b", re.I)
 
 
+# Words before a command that make it something else: "don't just close it", "why did you just close it?", "when I'm done, lock it"
+NOT_NOW = re.compile(r"\b(?:\w+n['’]?t|never|not|if|when|whenever|once|after|before|until|till|unless|later|tomorrow|tonight|next time|as soon as|"
+                     r"every time|in case|did|should|have|has|had|was|were|is it|are you|am i|why|what|how|he|she|they|says?|said|told)\b", re.I)
+
+
+# "type hello in Notepad": where to type it, not words to type (11 Dec: it typed "hello in Notepad" into whatever was in front)
+TYPE_WHERE = re.compile(r"\b(?:in|into|on|inside)(?: to)? (?:the |my |a |an |this |that |google |microsoft |new )*(?:notepad|notes?|sticky notes|word|excel|powerpoint|"
+                        r"chrome|edge|browser|google|youtube|gmail|vs ?code|spotify|discord|telegram|whatsapp|slack|teams|paint|calculator|terminal|"
+                        r"(?:\w+ )?(?:box|field|bar|window|document|doc|docs|file|page|chat|cell|form|editor|sheet))$")
+
+
 def parse(text):
     """The command's meaning as (what, details), or None if this isn't an instant command. Does nothing itself.
     'No, just leave it wherever it is, just minimise this WhatsApp window right now': the command at the end counts, when
@@ -91,22 +102,27 @@ def parse(text):
     if p is not None:
         return p
     parts = [x for x in re.split(r"[,.;!?]+|\bjust\b", text) if x.strip()]
-    if len(parts) < 2 or ASKS.search(" ".join(parts[:-1])):
+    before = " ".join(parts[:-1])
+    if len(parts) < 2 or ASKS.search(before) or NOT_NOW.search(before):
         return None
     return _parse(clean(parts[-1]), parts[-1])
 
 
 def _parse(t, text):
+    m = CLOSE_ALL.fullmatch(t or "")  # (before the "and" rule: "everything except Claude and Spotify")
+    if m and not re.search(r"\btabs?\b", t) and (m.group("keep") or re.search(r"\b(?:other|windows?|apps?|applications?|programs?)\b", t)):
+        keep = m.group("keep") or ("" if not re.search(r"\bother\b", t) else "this")  # (a bare "close everything" is for the brain)
+        return "closeall", [re.sub(r"^keep(?:ing)? ", "", k.strip()) for k in re.split(r",| and | or ", keep) if k.strip()][:4]
     if not t or len(t.split()) > 12 or re.search(r"\b(and|then|after that|also|but)\b", t):
         return None
     if t in SHORTCUTS:  # "save", "undo", "exit full screen"
         return "keys", (SHORTCUTS[t], "")
     # windows: the one you're looking at
     m = re.fullmatch(rf"{OP} (?:it|this|that|{THIS}{NOUN}){WHERE}", t)
-    if m:
+    if m and not re.fullmatch(r"(?:close|exit) (?:this |the |that |my |current )*page", t):
         return "window", (_op(m.group(1)), "")
-    # browser tabs and pages
-    if re.fullmatch(r"close (?:this |the |that |current |active |open )*tab", t):
+    # browser tabs and pages ("close this page" is its tab, not all of Chrome)
+    if re.fullmatch(r"close (?:this |the |that |current |active |open )*tab|(?:close|exit) (?:this |the |that |my |current )*(?:web ?)?page", t):
         return "tab", "ctrl+w"
     if re.fullmatch(r"(?:open )?(?:a )?new tab", t):
         return "tab", "ctrl+t"
@@ -246,7 +262,7 @@ def _parse(t, text):
         words = keys.split()
         mods = [w for w in words[:-1] if w in ("ctrl", "alt", "shift", "win")]
         return "keys", ("+".join(mods + [words[-1]]), "")
-    if t.startswith("type ") and not re.search(r"\b(message|email|mail|reply|to \w+ on|in whatsapp|in telegram)\b", t) \
+    if t.startswith("type ") and not TYPE_WHERE.search(t) and not re.search(r"\b(message|email|mail|reply|to \w+ on|in whatsapp|in telegram)\b", t) \
             and not PRIVATE.search(t):
         m = re.search(r"\btype\s+(?:in\s+|out\s+)?(.+)$", text.strip(), re.I)
         # "type my name", "type the address", "type something nice": a description of the words, not the words themselves
@@ -261,7 +277,12 @@ def _op(word):
 
 
 # Things that would get in the way of a task that's running (Pluto's hands are busy with the screen)
-SCREEN_USERS = {"window", "tab", "tabs", "page", "keys", "front", "scroll", "type", "radio", "settings", "folder"}
+SCREEN_USERS = {"window", "tab", "tabs", "page", "keys", "front", "scroll", "type", "radio", "settings", "folder", "closeall"}
+# "Close everything except Claude", "close all the windows on the screen other than Claude", "close all other windows"
+# (12 Dec: done by the AI helper with two commands and two questions, in 50 seconds)
+CLOSE_ALL = re.compile(r"(?:close|quit|exit|shut)(?: down)? (?:all(?: of)?|every|everything|all other|every other)(?: the| my)?(?: other)?"
+                       r"(?: (?:open |opened |running )?(?:windows?|apps?|applications?|programs?|things|stuff))?(?: (?:on|from|in) (?:the |my )?(?:screen|desktop|laptop|computer|pc|taskbar))?"
+                       r"(?: (?:except|but|other than|apart from|besides|leaving|keep(?:ing)?(?: open)?|not) (?:for )?(?:the |my )?(?P<keep>[a-z0-9 .,'-]{2,60}?)(?: (?:open|window|app|running))?)?")
 
 
 # ---- doing it ----
@@ -520,6 +541,31 @@ def _close(h):
     ctypes.windll.user32.PostMessageW(h, 0x0010, 0, 0)  # WM_CLOSE: like clicking the window's X
 
 
+def close_all(keep):
+    """Every app window closes, like clicking its X (each app may still ask about unsaved work), except the ones named
+    ('this': the one in front). Pluto's own windows stay. If a named one isn't open, nothing is closed (it may be misheard)."""
+    wins = desktop.app_windows()
+    front = desktop.front_window()[0]
+    kept, gone = [], []
+    names = [k for k in keep if k != "this"]
+    for name in names:
+        words = desktop.title_words(name)
+        hits = [h for h, t in wins if desktop._names(words, t) or (len(words) == 1 and desktop.has_word(words[0], desktop.app_of(t).lower()))]
+        if not hits:
+            return f"[calm] {name.title() if name.islower() else name} isn't open, so I didn't close anything."
+        kept += hits
+    if "this" in keep and front:
+        kept.append(front)
+    for h, _t in wins:
+        if h not in kept:
+            _close(h)
+            gone.append(h)
+    if not gone:
+        return "[calm] There's nothing else open."
+    left = " and ".join(n.title() if n.islower() else n for n in names) if names else "the one in front" if "this" in keep else ""
+    return f"[calm] Closed {len(gone)} window{'s' if len(gone) != 1 else ''}." + (f" {left} is still open." if left else "")
+
+
 def tabs(how, name=""):
     """'close all tabs': the browser's windows close, like clicking their X (Chrome can reopen them from History).
     'switch to the YouTube tab': the browser's tab search finds it. The browser in front, else the most recent one."""
@@ -577,6 +623,8 @@ def run(what, arg, app_list=()):
                 "alt+right": "[calm] Going forward.", "f5": "[calm] Reloading."}[arg]
     if what == "tabs":
         return tabs(*arg)
+    if what == "closeall":
+        return close_all(arg)
     if what == "keys":
         keys, reply = arg
         h, _ = desktop.front_window()

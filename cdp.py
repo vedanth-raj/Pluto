@@ -12,6 +12,7 @@ import subprocess
 import time
 import urllib.parse
 import urllib.request
+import zlib
 
 try:
     import websocket
@@ -52,7 +53,9 @@ def _json(port, path, method="GET"):
 
 
 class Browser:
-    def __init__(self, profile_dir, port=9333, headless=False, chrome=None):
+    def __init__(self, profile_dir, port=None, headless=False, chrome=None):
+        # each Windows user's own (12 Dec: with one port for everyone, a second user's Pluto drove the first user's Chrome)
+        port = port or 9333 + zlib.crc32(os.environ.get("USERNAME", "").lower().encode()) % 400
         self.port, self.proc = port, None
         if not _port_open(port):
             chrome = chrome or find_chrome()

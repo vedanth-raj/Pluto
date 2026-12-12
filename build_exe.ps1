@@ -32,7 +32,8 @@ $cmd = @(
     "echo.",
     "echo   Unpacking Pluto...",
     "set ""DEST=%TEMP%\Pluto-Setup-%RANDOM%%RANDOM%""",
-    "powershell -NoProfile -ExecutionPolicy Bypass -Command ""Expand-Archive -LiteralPath '%~dp0Pluto-Setup.zip' -DestinationPath '%DEST%' -Force""",
+    "set ""ZIP=%~dp0Pluto-Setup.zip""",  # (in variables, not in quotes: a user name can have an apostrophe in it)
+    "powershell -NoProfile -ExecutionPolicy Bypass -Command ""Expand-Archive -LiteralPath `$env:ZIP -DestinationPath `$env:DEST -Force""",
     "if errorlevel 1 (",
     "  echo   Pluto could not be unpacked. Please download it again.",
     "  pause",

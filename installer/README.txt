@@ -33,8 +33,10 @@ Safety built in:
   - it always asks you first before paying or buying anything
   - it deletes, unsubscribes or sends a message only when you asked for that; anything you didn't ask for
     needs your clear "yes" first (a WhatsApp message is checked: the right chat, the words typed, then sent)
-  - a command that changes anything on your PC is shown to you and needs your "yes";
-    it never touches security settings, passwords, browser logins or downloads code
+  - posting anything publicly always needs your "yes"
+  - opening, copying, moving or renaming what you asked for happens at once; any other command that changes
+    your PC is shown to you and needs your "yes"; it never touches security settings, passwords, browser
+    logins or downloads code
 
 
 INSTALL  (10-30 minutes, mostly downloads)
@@ -112,3 +114,9 @@ HELP
 UNINSTALL
 ---------
   Start menu > Pluto > Uninstall Pluto.
+
+
+LICENSE
+-------
+  Pluto is free for personal, school and other noncommercial use. You may not copy it on to others, change it or
+  sell it. The full terms are in LICENSE.txt. To share Pluto, share its website or GitHub page.

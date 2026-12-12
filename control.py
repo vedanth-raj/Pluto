@@ -20,6 +20,8 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import otherai
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 PORT = 47830  # the usual one; if Windows has it reserved (Hyper-V, WSL and Docker reserve blocks) or another app has
 PORTS = range(PORT, PORT + 10)  # it, the next free one is used, and saved in PORT_FILE so the shortcut finds it
@@ -57,12 +59,18 @@ def set_startup(on):
     subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps], env=env, creationflags=NOWIN)
 
 
+def agents(p):
+    """Everything that can be doing a job."""
+    return [a for a in (getattr(p, "web_agent", None), getattr(p, "desk_agent", None), getattr(p, "builder", None),
+                        getattr(p, "local_agent", None), *getattr(p, "extra", ())) if a is not None]
+
+
 def status(p):
     import assistant as A
     import agent
     now = time.time()
-    busy = next((a for a in (getattr(p, "web_agent", None), getattr(p, "desk_agent", None), getattr(p, "builder", None),
-                             getattr(p, "local_agent", None)) if a and a.busy), None)
+    jobs = [a for a in agents(p) if a.busy]  # several can run at once
+    busy = jobs[0] if jobs else None
     if not p.ready.is_set():
         state = "Starting up..."
     elif p.paused_for:
@@ -86,10 +94,11 @@ def status(p):
             "gemini": A.gemini_available(), "key_refused": A.key_refused(), "chrome": bool(agent.BRIDGE and agent.BRIDGE.connected()), "task": bool(busy),
             "hotkey": getattr(p, "hotkey", ""), "mic": getattr(p, "device", ""), "user_name": A.user_name(),
             "offline_model": A.brain_model(), "models": MODELS, "startup": os.path.exists(startup_link()),
-            "brain": A._online.get("model", ""), "save_history": s.get("save_history", True), "convo_quiet": A.convo_quiet(), "log_days": A.log_days(),
-            "screen_off": A.screen_off(), "mic_muted": getattr(p, "mic_muted", False),
+            "brain": A._online.get("model", ""), "backup": A.backup().status(), "services": [{"name": n, "url": u} for n, u in otherai.SERVICES], "save_history": s.get("save_history", True), "dont_ask": bool(s.get("dont_ask")), "convo_quiet": A.convo_quiet(), "log_days": A.log_days(),
+            "languages": A.languages(), "screen_off": A.screen_off(), "mic_muted": getattr(p, "mic_muted", False),
             "theme": s.get("theme", "system"), "version": version(),
-            "task_text": getattr(busy, "task_text", "")[:140] if busy else "",
+            "task_text": ((f"{len(jobs)} jobs: " if len(jobs) > 1 else "") + "  +  ".join(getattr(a, "task_text", "") for a in jobs))[:140],
+            "phone": p.phone.status() if getattr(p, "phone", None) else {"on": False},
             "doing": (busy.report().get("doing_now", "") if busy and hasattr(busy, "report") else "")[:140],
             "ears": getattr(getattr(p, "ears", None), "device", ""),
             "pull": {"model": PULL["model"], "pct": int(100 * PULL["done"] / PULL["total"]) if PULL["total"] else 0}
@@ -249,10 +258,12 @@ def _pull(p, m):
 
 
 def load_memory(c):
-    """Continue an old conversation: give the brain its last few messages, so follow-up questions make sense."""
+    """Continue an old conversation: give the brain its last few messages, so follow-up questions make sense. Not the ones
+    said in offline mode (unless it's on now): they'd go to Google with your next question."""
     import assistant as A
     A.HISTORY.clear()
-    for m in c.get("messages", [])[-12:]:
+    offline = A.settings().get("mode", "auto") == "offline"
+    for m in [m for m in c.get("messages", []) if offline or m.get("on")][-12:]:
         A.HISTORY.append(("user" if m.get("who") == "you" else "model", str(m.get("text", ""))))
 
 
@@ -274,6 +285,11 @@ def make_handler(p, tok):
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Frame-Options", "DENY")
             self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            # the page may only talk to Pluto itself: nothing shown in a chat can load or send anything elsewhere
+            self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src "
+                             "'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; "
+                             "form-action 'none'; frame-ancestors 'none'")
             self.end_headers()
             self.wfile.write(data)
 
@@ -311,6 +327,10 @@ def make_handler(p, tok):
                                         "using": getattr(p, "device", "") or ""})
             if u.path == "/api/update":
                 return self._send(200, check_update(force=q.get("force", [""])[0] == "1"))
+            if u.path == "/api/addons":
+                import connectors
+                return self._send(200, {"addons": p.addons.status() if getattr(p, "addons", None) else [], "catalog": connectors.CATALOG,
+                                        "built_in": connectors.BUILT_IN})
             if u.path == "/api/sessions":
                 return self._send(200, {"sessions": p.history.list(q.get("q", [""])[0])})
             if u.path == "/api/session":
@@ -340,13 +360,15 @@ def make_handler(p, tok):
                 elif a == "dismiss":
                     threading.Thread(target=p.end_convo, args=("",), daemon=True).start()
                 elif a == "stop_task":
-                    for ag in (p.web_agent, p.desk_agent, getattr(p, "builder", None)):
-                        if ag is not None:
-                            ag.stop()
+                    for ag in agents(p):
+                        ag.stop()
+                    getattr(p, "_drop_question", lambda: None)()  # it may have been waiting for your answer
                     getattr(p, "queue", []).clear()
                     p.event("pluto", "Stopped the task.")
                 elif a in ("online", "offline"):
                     s = A.settings()
+                    if s.get("mode") == "offline" and a == "online":
+                        A.forget_talk()  # what you said in offline mode isn't sent along with your next question
                     s["mode"] = "auto" if a == "online" else "offline"
                     A.save_settings(s)
                 elif a == "quit":  # same path as saying "terminate assistant": exits cleanly, the supervisor stops too
@@ -363,10 +385,14 @@ def make_handler(p, tok):
                         s["offline_model"], warm = m, True
                     elif (m != A.brain_model() and not have) or have is False:  # (also the one in use, if it's missing)
                         note = start_pull(p, m)  # downloaded first, then used; until then the old one answers
+                if "dont_ask" in body:  # "Don't ask" mode, like a bypass mode
+                    s["dont_ask"] = bool(body["dont_ask"])
                 if "save_history" in body:
                     s["save_history"] = bool(body["save_history"])
                 if str(body.get("convo_quiet", "")).isdigit() and int(body["convo_quiet"]) in A.QUIET_CHOICES:
                     s["convo_quiet"] = int(body["convo_quiet"])  # seconds of quiet before a conversation ends; 0 = never
+                if isinstance(body.get("languages"), list):  # besides English
+                    s["languages"] = [x for x in A.tongues.NAMES if x in body["languages"]]
                 if body.get("screen_off") in A.micguard.SCREEN_OFF:
                     s["screen_off"] = body["screen_off"]  # with the screen off, listen: when plugged in, always, never
                 if str(body.get("log_days", "")).isdigit() and int(body["log_days"]) in A.LOG_CHOICES:
@@ -407,6 +433,40 @@ def make_handler(p, tok):
                 if name and name not in names:
                     return self._send(400, {"error": "That microphone isn't connected now."})
                 return self._send(200, {"ok": True, "using": p.use_mic(name) or ""})
+            if path == "/api/phone":  # Your phone: connect your Telegram bot, a new pairing code, disconnect
+                ph, a = getattr(p, "phone", None), body.get("action")
+                if ph is None:
+                    return self._send(409, {"error": "Pluto is still starting. Try again in a moment."})
+                wrong = ph.connect(str(body.get("token", ""))[:200]) if a == "connect" else ""
+                if a == "code" and not ph.paired:
+                    ph.new_code()
+                elif a == "disconnect":
+                    ph.disconnect()
+                return self._send(400, {"error": wrong}) if wrong else self._send(200, {"ok": True, "phone": ph.status()})
+            if path == "/api/backup":  # Settings, Backup AI: the models it has, save it, take it away
+                ai, a = A.backup(), body.get("action")
+                url, key = str(body.get("url", ""))[:300], str(body.get("key", ""))[:300]
+                if a == "models":
+                    found = ai.models(url, key)
+                    return self._send(200 if found else 400, {"models": found} if found else {"error": "It didn't list its models. Check the address and the key."})
+                if a == "remove":
+                    ai.remove()
+                    return self._send(200, {"ok": True, "backup": ai.status()})
+                if a == "save":
+                    wrong = ai.save(url, str(body.get("model", ""))[:120], key, bool(body.get("first")))
+                    return self._send(400, {"error": wrong}) if wrong else self._send(200, {"ok": True, "backup": ai.status()})
+                return self._send(400, {"error": "unknown action"})
+            if path == "/api/addons":  # Add-ons: add one, switch it on or off, remove it
+                ad, a, name = getattr(p, "addons", None), body.get("action"), str(body.get("name", ""))
+                if ad is None:
+                    return self._send(409, {"error": "Pluto is still starting. Try again in a moment."})
+                wrong = ad.add(str(body.get("text", ""))[:15000]) if a == "add" else \
+                    ad.connect(str(body.get("name") or body.get("text") or "")[:500]) if a == "connect" else ""  # (your browser opens its sign-in page)
+                if a == "remove":
+                    ad.remove(name)
+                elif a in ("on", "off"):
+                    ad.switch(name, a == "on")
+                return self._send(400, {"error": wrong}) if wrong else self._send(200, {"ok": True, "addons": ad.status()})
             if path == "/api/session":  # History: continue, delete, or start a new chat
                 a, sid = body.get("action"), str(body.get("id", ""))
                 if a == "continue":
@@ -416,10 +476,11 @@ def make_handler(p, tok):
                     load_memory(c)
                     return self._send(200, {"ok": True, "sid": c["id"]})
                 if a == "delete":
+                    A.forget_talk()  # (in case it's the one going on now, or that just ended)
                     return self._send(200, {"ok": p.history.delete(sid)})
                 if a == "new":
                     p.history.new()
-                    A.HISTORY.clear()
+                    A.forget_talk()
                     return self._send(200, {"ok": True})
                 return self._send(400, {"error": "unknown action"})
             if path == "/api/report":  # Report a problem: a private-details-removed file you read first (nothing is sent)
@@ -435,7 +496,8 @@ def make_handler(p, tok):
                 return self._send(200, {"ok": True, "path": where, "issues": report.ISSUES})
             if path == "/api/history" and body.get("action") == "clear":
                 p.history.clear()
-                A.HISTORY.clear()
+                A.forget_talk()
+                A.trim_log(days=1e-9)  # (what you said is in the log as well)
                 return self._send(200, {"ok": True})
             self._send(404, {"error": "not found"})
     return H
@@ -477,10 +539,13 @@ def saved_port():
 
 
 def running(port=None):
-    """Is Pluto Control answering there? (Pluto itself, not just any app on that port.)"""
+    """Is YOUR Pluto Control answering there? (Pluto itself, with your token: another Windows user's Pluto on this PC
+    answers the port too, but not to your token.)"""
+    port = port or saved_port()
+    req = urllib.request.Request(f"http://127.0.0.1:{port}/api/state?n=0", headers={"X-Pluto-Token": token(), "Host": f"127.0.0.1:{port}"})
     try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{port or saved_port()}/api/hello", timeout=1) as r:
-            return json.loads(r.read() or b"{}").get("app") == "pluto"
+        with urllib.request.urlopen(req, timeout=2) as r:
+            return "status" in json.loads(r.read() or b"{}")
     except (OSError, ValueError):
         return False
 

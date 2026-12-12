@@ -161,6 +161,11 @@ body[data-s=listening] #talk{color:#fff;background:var(--ok);animation:ring 1.6s
 .row:hover .copy{opacity:1}.copy:hover{background:var(--surface2);color:var(--text)}
 #ver{font-size:12px;color:var(--muted);display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 0}
 #ver a{color:var(--accent)}
+.steps{margin:2px 0 4px;padding-left:18px;line-height:1.55;font-size:12.5px}
+.rowend{display:flex;gap:8px;align-items:center;justify-content:flex-end}.rowend .btn{white-space:nowrap;flex:none}.sw>.rowend{flex:none}.rowend .errt{flex:1;color:var(--danger);font-size:12px}
+.big{font-size:15px;font-weight:600;user-select:text;overflow-wrap:anywhere}.big.code{font-size:22px;letter-spacing:3px;font-variant-numeric:tabular-nums}
+#adtext{width:100%;box-sizing:border-box;min-height:58px;padding:8px 10px;border-radius:10px;border:1px solid var(--line2);background:var(--surface);color:inherit;font:12px/1.45 Consolas,monospace;resize:vertical}
+.adtools{display:block;color:var(--muted);font-size:11.5px;margin-top:2px}
 #repbox{padding:2px 0 12px}
 #repbox textarea{width:100%;box-sizing:border-box;min-height:64px;padding:8px 10px;border-radius:10px;border:1px solid var(--line2);
   background:var(--surface);color:var(--text);font:inherit;font-size:13px;resize:vertical}
@@ -208,7 +213,7 @@ body[data-s=listening] #talk{color:#fff;background:var(--ok);animation:ring 1.6s
 <div class="composer">
   <form id="f" autocomplete="off">
     <button type="button" class="round" id="talk" title="Talk (also stops Pluto if it is speaking)" aria-label="Talk"><svg class="ico" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg></button>
-    <input id="q" placeholder="Ask Pluto or give it a task…" aria-label="Message Pluto">
+    <input id="q" maxlength="2000" placeholder="Ask Pluto or give it a task…" aria-label="Message Pluto">
     <button class="round" id="send" title="Send" aria-label="Send"><svg class="ico" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></svg></button>
   </form>
   <div class="hint"><span id="hk">Say "Hey Pluto"</span><button id="bye" type="button">End conversation</button></div>
@@ -233,6 +238,15 @@ body[data-s=listening] #talk{color:#fff;background:var(--ok);animation:ring 1.6s
     <div class="group">
       <label class="field"><span>Gemini key (free, for tasks and online answers)</span><input type="password" id="gkey" placeholder="Paste a key from aistudio.google.com/apikey"></label>
       <label class="field"><span>Offline model (used without internet)</span><select id="model"></select></label>
+      <div class="field"><span>Backup AI (optional): answers when Google's free AI is busy or at its daily limit. What you ask then goes to the service you pick, with your own key.</span>
+        <select id="bksvc" aria-label="Backup AI service"></select>
+        <input type="text" id="bkurl" placeholder="https://... (the service's address, ending in /v1)" aria-label="Backup AI address" hidden>
+        <input type="password" id="bkkey" placeholder="Paste its API key" autocomplete="off" aria-label="Backup AI key">
+        <input type="text" id="bkmodel" list="bkmodels" placeholder="Model name (Find models lists them)" aria-label="Backup AI model"><datalist id="bkmodels"></datalist>
+        <label class="sw" style="display:flex;justify-content:space-between;align-items:center;margin-top:6px"><span>Use it for all answers, not only as a backup</span><span class="toggle"><input type="checkbox" id="bkfirst" aria-label="Use it for all answers"><i></i></span></label>
+        <div class="rowend"><span id="bkerr" class="errt"></span><button class="btn" id="bkfind" style="height:30px;padding:0 12px">Find models</button>
+          <button class="btn danger" id="bkno" style="height:30px;padding:0 12px" hidden>Remove</button><button class="btn primary" id="bkgo" style="height:30px;padding:0 12px">Save</button></div>
+        <div class="mhint" id="bkstate"></div></div>
     </div>
     <div class="gh">Listening</div>
     <div class="group">
@@ -242,10 +256,36 @@ body[data-s=listening] #talk{color:#fff;background:var(--ok);animation:ring 1.6s
       <label class="field"><span>When the screen is off, listen</span><select id="scroff">
         <option value="plugged">Only when plugged in (lets the battery rest)</option><option value="always">Always</option>
         <option value="never">Never</option></select></label>
+      <div class="field sw"><span>Also understand Hindi (हिन्दी)</span><label class="toggle"><input type="checkbox" id="langhi" aria-label="Also understand Hindi"><i></i></label></div>
+      <div class="field sw"><span>Also understand Telugu (తెలుగు)</span><label class="toggle"><input type="checkbox" id="langte" aria-label="Also understand Telugu"><i></i></label></div>
+      <div id="langnote" hidden><div class="field"><span>Speaking Hindi or Telugu to Pluto needs an NVIDIA graphics card. You can still type them.</span></div></div>
       <div class="field sw"><span>Not hearing you well?</span><button class="btn" id="miccheck" style="height:30px;padding:0 12px">Mic check</button></div>
+    </div>
+    <div class="gh">Your phone</div>
+    <div class="group">
+      <div id="phoff">
+        <div class="field"><span>Message Pluto from anywhere with Telegram (free), and it works on this laptop. Your messages and its answers pass through Telegram, so keep passwords out of them.</span>
+          <ol class="steps"><li>On your phone, in Telegram, open <b>@BotFather</b>.</li><li>Send <b>/newbot</b> and answer its two questions.</li><li>It sends you a long token. Paste it here:</li></ol>
+          <input type="password" id="phtok" placeholder="Paste the token" autocomplete="off" aria-label="Telegram bot token">
+          <div class="rowend"><span id="pherr" class="errt"></span><button class="btn primary" id="phgo" style="height:30px;padding:0 12px">Connect</button></div></div>
+      </div>
+      <div id="phpair" hidden><div class="field"><span>Last step: on your phone, open this and send the code.</span>
+        <div class="big" id="phbot"></div><div class="big code" id="phcode"></div>
+        <div class="rowend"><button class="btn" id="phnew" style="height:30px;padding:0 12px">New code</button><button class="btn danger" id="phno" style="height:30px;padding:0 12px">Cancel</button></div></div></div>
+      <div id="phon" hidden><div class="field sw"><span id="phwho"></span><button class="btn danger" id="phbye" style="height:30px;padding:0 12px">Disconnect</button></div></div>
+    </div>
+    <div class="gh">Add-ons</div>
+    <div class="group">
+      <div id="adlist"></div>
+      <div class="field"><span>Connect an online service (optional)<small class="adtools">Your browser opens the service's own sign-in page: you sign in and allow Pluto there. Pluto keeps the key on this PC only. <span id="adbuilt"></span></small></span>
+        <div class="rowend" id="adcat"></div></div>
+      <div class="field"><span>Add-ons give Pluto new abilities. Paste an MCP add-on's settings, the line that runs it, or an online add-on's https address. One that runs on this PC can do anything a program can, so only add ones you trust.</span>
+        <textarea id="adtext" rows="3" placeholder="uvx mcp-server-time" aria-label="Add-on settings"></textarea>
+        <div class="rowend"><span id="aderr" class="errt"></span><button class="btn primary" id="adgo" style="height:30px;padding:0 12px">Add</button></div></div>
     </div>
     <div class="gh">Privacy &amp; start-up</div>
     <div class="group">
+      <div class="field sw"><span>Don't ask me yes or no (like a bypass mode)<small class="adtools">Pluto just does what you ask. It still asks before paying or buying, and before sending, deleting or posting anything you didn't ask for. It never types passwords. Or say "Hey Pluto, stop asking me for permission".</small></span><label class="toggle"><input type="checkbox" id="dontask" aria-label="Don't ask me yes or no"><i></i></label></div>
       <div class="field sw"><span>Start Pluto with Windows</span><label class="toggle"><input type="checkbox" id="startup" aria-label="Start Pluto with Windows"><i></i></label></div>
       <div class="field sw"><span>Keep my chat history on this PC</span><label class="toggle"><input type="checkbox" id="savehist" aria-label="Keep my chat history on this PC"><i></i></label></div>
       <label class="field"><span>Keep Pluto's log (what it heard and did, for fixing problems) for</span><select id="logdays">
@@ -306,7 +346,8 @@ function clockLeft(s){const h=Math.floor(s/3600),m=Math.floor(s%3600/60),x=s%60;
 function stateKey(s){s=s||"";if(/^(Paused|Your microphone|Resting)/.test(s))return "paused";if(/^Speaking/.test(s))return "speaking";if(/^Working/.test(s))return "working";
   if(/^Listening/.test(s))return "listening";if(/^Starting/.test(s))return "thinking";return "idle"}
 function niceState(s){if(/^Working/.test(s))return "Working on a task";if(/^Speaking/.test(s))return "Speaking · talk over me to interrupt";if(/^Waiting/.test(s))return 'Waiting for "Hey Pluto"';return s}
-async function poll(){if(polling)return;polling=true;try{const r=await api("/api/state?sid="+encodeURIComponent(sid||"")+"&n="+n);st=r.status;
+async function poll(){if(polling)return;polling=true;try{const was=sid,r=await api("/api/state?sid="+encodeURIComponent(sid||"")+"&n="+n);st=r.status;
+  if(was!==sid)throw 0;  // (you went back to the chat going on now while this was on its way: ask again)
   if(r.sid!==sid){sid=r.sid;n=0;if(!viewing)show([],true)}if(!viewing)show(r.messages,false);n=r.from+r.messages.length;
   document.body.dataset.s=stateKey(st.state);$("state").textContent=niceState(st.state)+(st.pull?" · downloading "+st.pull.model+" "+st.pull.pct+"%":"");
   const on=st.mode!=="offline"&&st.online;$("modeT").textContent=st.mode==="offline"?"Offline mode":(on?"Online":st.key_refused?"Offline · Gemini key refused":"Offline · no internet");$("mode").classList.toggle("on",on);
@@ -320,11 +361,12 @@ async function poll(){if(polling)return;polling=true;try{const r=await api("/api
   $("extdir").textContent=st.ext_dir||"";  // linked once = done (Chrome simply being closed doesn't bring the guide back)
   $("connect").classList.toggle("show",!(woke&&st.gemini&&linked)&&!laterKey&&!guideOff()&&!viewing);
   if(st.theme&&st.theme!==lastTheme)applyTheme(st.theme);
+  if($("settings").classList.contains("show"))phoneView(st.phone);
   const tm=st.timers||[];$("tmr").classList.toggle("show",tm.length>0);
   if(tm.length){const x=tm[0],left=Math.max(0,Math.round(x.due-Date.now()/1000));  // the next one: a countdown, or its time
-    $("tmrT").textContent=(x.kind==="timer"?(x.label?x.label.charAt(0).toUpperCase()+x.label.slice(1)+" ":"Timer ")+clockLeft(left):(x.kind==="alarm"?"Alarm ":"Reminder ")+
+    $("tmrT").textContent=(x.kind==="timer"?(x.label?x.label.charAt(0).toUpperCase()+x.label.slice(1)+" ":"Timer ")+clockLeft(left):(x.kind==="alarm"?"Alarm ":x.kind==="job"?"Job ":"Reminder ")+
       new Date(x.due*1000).toLocaleTimeString([],{hour:"numeric",minute:"2-digit"}))+(tm.length>1?"  +"+(tm.length-1):"")}
-}catch(e){document.body.dataset.s="off";$("state").textContent="Pluto is not running"}
+}catch(e){if(e){document.body.dataset.s="off";$("state").textContent="Pluto is not running"}}
   polling=false;clearTimeout(timer);timer=setTimeout(poll,800)}
 function openSheet(id){$(id).classList.add("show");$("scrim").classList.add("show")}
 function closeSheets(){for(const s of document.querySelectorAll(".sheet"))s.classList.remove("show");$("scrim").classList.remove("show");clearInterval(micT)}
@@ -365,7 +407,9 @@ async function openChat(id){closeSheets();if(id===sid){if(viewing)backToNow();re
   $("bwhen").textContent="Past chat · "+day(viewing.started)+", "+hhmm(viewing.started);$("banner").classList.add("show");show(viewing.messages,true)}
 function backToNow(){viewing=null;$("banner").classList.remove("show");sid="-";n=0;poll()}
 async function cont(){if(!viewing)return;await api("/api/session",{action:"continue",id:viewing.id});backToNow()}
-async function send(v){v=(v||"").trim();if(!v)return;if(viewing)await cont();api("/api/command",{text:v})}
+async function send(v){v=(v||"").trim();if(!v)return;
+  try{if(viewing)await cont();const r=await api("/api/command",{text:v});if(r.error)throw r.error}
+  catch(e){if(!$("q").value)$("q").value=v;toast("Pluto isn't answering, so that wasn't sent.")}}  // (what you typed is put back)
 $("f").onsubmit=e=>{e.preventDefault();const v=$("q").value;$("q").value="";send(v)};
 $("talk").onclick=()=>api("/api/action",{action:"talk"});$("stop").onclick=()=>{api("/api/action",{action:"stop_task"});toast("Stopping the task")};
 $("bye").onclick=()=>api("/api/action",{action:"dismiss"});
@@ -380,14 +424,54 @@ $("clearall").onclick=async()=>{if(!confirm("Delete all your saved chats? This c
 $("gear").onclick=()=>{$("name").value=st.user_name&&st.user_name!=="friend"?st.user_name:"";const sel=$("model");sel.replaceChildren();
   const hint={"qwen3.5:0.8b":"smallest, quickest","qwen3.5:2b":"small and quick","qwen3.5:4b":"balanced, good for most laptops","qwen3.5:9b":"smartest, needs an 8 GB graphics card"};
   for(const m of st.models||[]){const o=el("option","",hint[m]?m+"  ("+hint[m]+")":m);o.value=m;o.selected=m===st.offline_model;sel.appendChild(o)}
-  $("startup").checked=!!st.startup;$("savehist").checked=st.save_history!==false;$("gkey").value="";
+  $("startup").checked=!!st.startup;$("savehist").checked=st.save_history!==false;$("dontask").checked=!!st.dont_ask;$("gkey").value="";
   $("quiet").value=String(st.convo_quiet==null?30:st.convo_quiet);$("logdays").value=String(st.log_days||7);$("scroff").value=st.screen_off||"plugged";
+  for(const l of ["hi","te"])$("lang"+l).checked=(st.languages||[]).includes(l);$("langnote").hidden=st.ears!=="cpu";
   for(const b of document.querySelectorAll("#theme button"))b.classList.toggle("on",b.dataset.t===(st.theme||"system"));
   $("verT").textContent="Pluto "+(st.version||"")+(updInfo&&updInfo.update?" · version "+updInfo.latest+" is ready":"");
   $("gkey").placeholder=st.key_refused?"Google refused your key. Paste a new one":st.gemini?"Key saved. Paste a new one to replace it":"Paste a key from aistudio.google.com/apikey";
-  $("info").textContent=(st.mic?"Mic: "+st.mic:"")+(st.hotkey?" · Talk key: "+st.hotkey:"");openSheet("settings")};
+  $("info").textContent=(st.mic?"Mic: "+st.mic:"")+(st.hotkey?" · Talk key: "+st.hotkey:"");openSheet("settings");phoneView(st.phone);addonsLoad();backupView(st.backup)};
+// Backup AI: pick a service (or type another address), paste its key, find and pick a model, save (it's tried first)
+function backupView(b){b=b||{};const s=$("bksvc");s.replaceChildren();
+  for(const x of [...(st.services||[]),{name:"Another one (type its address)",url:""}]){const o=el("option","",x.name);o.value=x.url;s.appendChild(o)}
+  const known=(st.services||[]).some(x=>x.url===b.url);s.value=b.on?(known?b.url:""):(st.services&&st.services[0]?st.services[0].url:"");
+  $("bkurl").hidden=s.value!=="";$("bkurl").value=b.on&&!known?b.url:"";$("bkmodel").value=b.model||"";$("bkfirst").checked=!!b.first;$("bkkey").value="";
+  $("bkkey").placeholder=b.key?"Key saved. Paste a new one to replace it":"Paste its API key";$("bkno").hidden=!b.on;$("bkerr").textContent="";
+  $("bkstate").textContent=b.on?("In use: "+b.service+", "+b.model+(b.first?", for all answers":", as a backup")+(b.problem?". Lately "+b.problem+".":"")):"Not set. Free ones: OpenRouter (pick a model ending in :free) or Groq."}
+const bkUrl=()=>$("bksvc").value||$("bkurl").value.trim();
+$("bksvc").onchange=()=>{$("bkurl").hidden=$("bksvc").value!=="";$("bkmodels").replaceChildren()};
+async function backupDo(b){$("bkerr").textContent="";const r=await api("/api/backup",b).catch(()=>({error:"Pluto isn't running."}));if(r.error)$("bkerr").textContent=r.error;
+  if(r.backup){st.backup=r.backup;backupView(r.backup)}return r}
+$("bkfind").onclick=async()=>{$("bkfind").disabled=true;const r=await backupDo({action:"models",url:bkUrl(),key:$("bkkey").value.trim()});$("bkfind").disabled=false;
+  if(r.models){const d=$("bkmodels");d.replaceChildren(...r.models.map(m=>{const o=el("option");o.value=m;return o}));toast(r.models.length+" models found");$("bkmodel").focus()}};
+$("bkgo").onclick=async()=>{$("bkgo").disabled=true;$("bkgo").textContent="Checking…";
+  const r=await backupDo({action:"save",url:bkUrl(),key:$("bkkey").value.trim(),model:$("bkmodel").value.trim(),first:$("bkfirst").checked});
+  $("bkgo").disabled=false;$("bkgo").textContent="Save";if(!r.error)toast("Backup AI added")};
+$("bkno").onclick=async()=>{if(confirm("Remove your backup AI? Its key is deleted from this PC.")){await backupDo({action:"remove"});toast("Backup AI removed")}};
+function phoneView(ph){ph=ph||{};$("phoff").hidden=!!ph.on;$("phpair").hidden=!ph.on||!!ph.paired;$("phon").hidden=!ph.paired;
+  if(ph.on&&!ph.paired){$("phbot").textContent="t.me/"+ph.bot;$("phcode").textContent=ph.code||"(the code ran out: press New code)"}
+  if(ph.paired)$("phwho").textContent="Connected to "+ph.who+" (@"+ph.bot+")"+(ph.error?". "+ph.error:"")}
+async function phoneDo(b){const r=await api("/api/phone",b).catch(()=>({error:"Pluto isn't running."}));$("pherr").textContent=r.error||"";if(r.phone){st.phone=r.phone;phoneView(r.phone)}return r}
+$("phgo").onclick=async()=>{$("phgo").disabled=true;const r=await phoneDo({action:"connect",token:$("phtok").value.trim()});$("phgo").disabled=false;if(!r.error)$("phtok").value=""};
+$("phnew").onclick=()=>phoneDo({action:"code"});$("phno").onclick=()=>phoneDo({action:"disconnect"});
+$("phbye").onclick=()=>{if(confirm("Disconnect your phone from Pluto?"))phoneDo({action:"disconnect"})};
+function addonsView(list,catalog,built){const L=$("adlist");L.replaceChildren();for(const a of list||[]){const row=el("div","field sw"),t=el("span","");t.append(a.name+(a.online?" (online)":""));
+    t.appendChild(el("small","adtools",!a.on?"Off":a.signing_in?"Waiting for you to sign in, in your browser…":a.error||(a.ready?a.tools.join(", "):"Starting…")));row.appendChild(t);
+    const box=el("div","rowend"),b1=el("button","btn",a.on?"Turn off":"Turn on"),b2=el("button","btn danger","Remove"),bs=[b1,b2];
+    if(a.online&&a.on&&!a.ready&&!a.signing_in){const b0=el("button","btn primary",a.connected?"Sign in again":"Connect");b0.onclick=()=>addonDo({action:"connect",name:a.name}).then(r=>{if(!r.error)toast("Sign in and allow Pluto in your browser")});bs.unshift(b0)}
+    for(const b of bs){b.style.height="30px";b.style.padding="0 10px"}
+    b1.onclick=()=>addonDo({action:a.on?"off":"on",name:a.name});b2.onclick=()=>{if(confirm("Remove the add-on "+a.name+"?"))addonDo({action:"remove",name:a.name})};
+    box.append(...bs);row.appendChild(box);L.appendChild(row)}
+  if(catalog){const C=$("adcat");C.replaceChildren();const have=new Set((list||[]).map(a=>a.name));for(const c of catalog){if(have.has(c.name))continue;
+    const b=el("button","btn","Connect "+c.title);b.title=c.what;b.style.height="30px";b.style.padding="0 10px";
+    b.onclick=()=>addonDo({action:"connect",name:c.name}).then(r=>{if(!r.error)toast("Sign in to "+c.title+" and allow Pluto, in your browser")});C.appendChild(b)}
+    if(!C.children.length)C.appendChild(el("small","adtools","All connected."))}
+  if(built)$("adbuilt").textContent=built.map(b=>b.title+": "+b.what).join(". ")+"."}
+let addonT=0;async function addonsLoad(){clearTimeout(addonT);if(!$("settings").classList.contains("show"))return;const r=await api("/api/addons").catch(()=>({}));addonsView(r.addons,r.catalog,r.built_in);addonT=setTimeout(addonsLoad,4000)}
+async function addonDo(b){const r=await api("/api/addons",b).catch(()=>({error:"Pluto isn't running."}));$("aderr").textContent=r.error||"";if(r.addons)addonsView(r.addons);return r}
+$("adgo").onclick=async()=>{const r=await addonDo({action:"add",text:$("adtext").value});if(!r.error){$("adtext").value="";toast("Added. Starting it…")}};
 $("save").onclick=async()=>{const r=await api("/api/settings",{user_name:$("name").value,offline_model:$("model").value,startup:$("startup").checked,
-  save_history:$("savehist").checked,convo_quiet:$("quiet").value,log_days:$("logdays").value,screen_off:$("scroff").value,gemini_key:$("gkey").value.trim()});if(r&&r.error){$("info").textContent=r.error;return}
+  save_history:$("savehist").checked,dont_ask:$("dontask").checked,convo_quiet:$("quiet").value,log_days:$("logdays").value,screen_off:$("scroff").value,languages:["hi","te"].filter(l=>$("lang"+l).checked),gemini_key:$("gkey").value.trim()});if(r&&r.error){$("info").textContent=r.error;return}
   $("gkey").value="";closeSheets();toast(r&&r.note?r.note:"Settings saved")};
 for(const b of document.querySelectorAll("#theme button"))b.onclick=()=>{applyTheme(b.dataset.t);api("/api/settings",{theme:b.dataset.t})};
 async function connectKey(){const k=$("ckey").value.trim();$("cerr").textContent="";if(!k){$("cerr").textContent="Paste your key first.";return}

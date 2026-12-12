@@ -154,7 +154,8 @@ def read(rect, timeout=8.0):
     ans = READER.read(grey, timeout)
     if not ans.get("ok"):
         raise OSError(ans.get("error") or "OCR failed")
-    left, top = max(0, int(rect[0])), max(0, int(rect[1]))
+    vx, vy, _w, _h = desktop.virtual_screen()  # (where grab() started: below zero on a monitor to the left of the main one, or above)
+    left, top = max(vx, int(rect[0])), max(vy, int(rect[1]))
     out = []
     for ln in ans.get("lines", []):
         words = [{"text": t, "x": x + left, "y": y + top, "w": w, "h": h} for t, x, y, w, h in ln["w"]]
